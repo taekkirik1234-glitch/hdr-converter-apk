@@ -24,9 +24,16 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install dependensi dan buat proyek Android
+      - name: Install dependensi dan salin mesin FFmpeg lokal
         run: |
           npm install
+          npm install @ffmpeg/core@0.12.6
+          mkdir -p www/ffmpeg
+          cp node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.js www/ffmpeg/
+          cp node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.wasm www/ffmpeg/
+          cp node_modules/@ffmpeg/ffmpeg/dist/esm/worker.js www/ffmpeg/
+          cp node_modules/@ffmpeg/ffmpeg/dist/esm/const.js www/ffmpeg/
+          cp node_modules/@ffmpeg/ffmpeg/dist/esm/errors.js www/ffmpeg/
           npx cap add android
           npx cap sync android
 
