@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HDR10 Converter</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
+    .card { max-width: 480px; margin: 0 auto; background: #1e293b; border-radius: 16px; padding: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
+    h1 { font-size: 1.35rem; margin: 0 0 6px; }
+    p.sub { color: #94a3b8; font-size: 0.9rem; margin: 0 0 18px; }
+    label { display: block; font-size: 0.9rem; margin: 14px 0 6px; font-weight: 600; }
+    input[type="file"], select, input[type="range"] { width: 100%; box-sizing: border-box; }
+    select { padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; }
+    .val { float: right; color: #38bdf8; }
+    button { width: 100%; margin-top: 20px; padding: 14px; border: none; border-radius: 10px; background: #0284c7; color: white; font-size: 1rem; font-weight: 700; cursor: pointer; }
+    button:disabled { background: #475569; cursor: not-allowed; }
+    #status { margin-top: 14px; font-size: 0.9rem; color: #cbd5e1; background: #0f172a; padding: 12px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>HDR10 Video Converter</h1>
+    <p class="sub">Proses langsung di perangkat tanpa server</p>
+
+    <label>Pilih Video (SDR)</label>
+    <input type="file" id="videoInput" accept="video/*" />
+
+    <label>Mode Tampilan (Look)</label>
+    <select id="lookMode">
+      <option value="boost">Boost (Highlight Agresif)</option>
+      <option value="natural">Natural (Kurva Landai)</option>
+    </select>
+
+    <label>Kekuatan Silau / NPL <span class="val" id="nplVal">3000</span></label>
+    <input type="range" id="npl" min="1000" max="4000" step="200" value="3000" oninput="nplVal.textContent=this.value" />
+
+    <label>Highlight Boost <span class="val" id="hlVal">50</span></label>
+    <input type="range" id="highlight" min="0" max="100" value="50" oninput="hlVal.textContent=this.value" />
+
+    <label>Exposure (Stops) <span class="val" id="expVal">0.0</span></label>
+    <input type="range" id="exposure" min="-2" max="2" step="0.1" value="0" oninput="expVal.textContent=parseFloat(this.value).toFixed(1)" />
+
+    <label>Saturasi (%) <span class="val" id="satVal">100%</span></label>
+    <input type="range" id="saturation" min="50" max="180" value="100" oninput="satVal.textContent=this.value+'%'" />
+
+    <button id="processBtn" onclick="startProcess()">Proses ke HDR10</button>
+    <div id="status">Pilih video terlebih dahulu untuk memulai.</div>
+  </div>
+
+  <script>
+    function startProcess() {
+      const file = document.getElementById('videoInput').files[0];
+      const status = document.getElementById('status');
+      if (!file) {
+        status.textContent = 'Silakan pilih file video terlebih dahulu.';
+        return;
+      }
+      const params = {
+        look_mode: document.getElementById('lookMode').value,
+        npl: document.getElementById('npl').value,
+        highlight: document.getElementById('highlight').value,
+        exposure: document.getElementById('exposure').value,
+        saturation: document.getElementById('saturation').value
+      };
+      status.textContent = 'Siap memproses: ' + file.name + ' | Parameter: ' + JSON.stringify(params);
+    }
+  </script>
+</body>
+</html>
