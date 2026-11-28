@@ -1,0 +1,16 @@
+{
+  "name": "hdr-converter-apk",
+  "version": "1.0.0",
+  "description": "HDR10 Video Converter Android App",
+  "private": true,
+  "scripts": {
+    "cap:sync": "npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.0.0",
+    "@capacitor/core": "^6.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.0.0"
+  }
+}
