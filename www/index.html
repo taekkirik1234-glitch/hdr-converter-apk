@@ -15,8 +15,8 @@
     .val { float: right; color: #38bdf8; }
     button { width: 100%; margin-top: 20px; padding: 14px; border: none; border-radius: 10px; background: #0284c7; color: white; font-size: 1rem; font-weight: 700; cursor: pointer; }
     button:disabled { background: #475569; cursor: not-allowed; }
+    #saveBtn { display: none; background: #16a34a; margin-top: 14px; }
     #status { margin-top: 14px; font-size: 0.9rem; color: #cbd5e1; background: #0f172a; padding: 12px; border-radius: 8px; word-break: break-word; }
-    #downloadLink { display: none; margin-top: 14px; text-align: center; padding: 12px; border-radius: 10px; background: #16a34a; color: white; font-weight: 700; text-decoration: none; }
   </style>
 </head>
 <body>
@@ -53,7 +53,7 @@
 
     <button id="processBtn" onclick="startProcess()">Proses ke HDR10</button>
     <div id="status">Pilih video terlebih dahulu untuk memulai.</div>
-    <a id="downloadLink" download="hasil_hdr.mp4">Unduh Video Hasil</a>
+    <button id="saveBtn" onclick="saveVideoToDevice()">Simpan Video Hasil ke HP</button>
   </div>
 
   <script type="module">
@@ -61,6 +61,8 @@
     import { fetchFile } from 'https://unpkg.com/@ffmpeg/util@0.12.1/dist/esm/index.js';
 
     let ffmpeg = null;
+    let outputBytes = null;
+    let outputFilename = 'hasil_hdr.mp4';
 
     async function ensureFFmpeg(statusEl) {
       if (ffmpeg && ffmpeg.loaded) return ffmpeg;
@@ -75,11 +77,20 @@
       return ffmpeg;
     }
 
+    function uint8ToBase64(bytes) {
+      let binary = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    }
+
     window.startProcess = async function () {
       const file = document.getElementById('videoInput').files[0];
       const statusEl = document.getElementById('status');
       const btn = document.getElementById('processBtn');
-      const dl = document.getElementById('downloadLink');
+      const saveBtn = document.getElementById('saveBtn');
 
       if (!file) {
         statusEl.textContent = 'Silakan pilih file video terlebih dahulu.';
@@ -87,7 +98,8 @@
       }
 
       btn.disabled = true;
-      dl.style.display = 'none';
+      saveBtn.style.display = 'none';
+      outputBytes = null;
 
       try {
         const ff = await ensureFFmpeg(statusEl);
@@ -128,18 +140,47 @@
           outName
         ]);
 
-        const data = await ff.readFile(outName);
-        const blob = new Blob([data.buffer], { type: 'video/mp4' });
-        const url = URL.createObjectURL(blob);
-
-        dl.href = url;
-        dl.download = `hdr_${file.name.replace(/\.[^/.]+$/, '')}.mp4`;
-        dl.style.display = 'block';
-        statusEl.textContent = 'Selesai! Silakan tekan tombol unduh di bawah.';
+        outputBytes = await ff.readFile(outName);
+        outputFilename = `hdr_${Date.now()}_${file.name.replace(/\.[^/.]+$/, '')}.mp4`;
+        saveBtn.style.display = 'block';
+        statusEl.textContent = 'Selesai! Tekan tombol hijau di bawah untuk menyimpan video.';
       } catch (err) {
         statusEl.textContent = 'Gagal memproses video: ' + (err?.message || err);
       } finally {
         btn.disabled = false;
+      }
+    };
+
+    window.saveVideoToDevice = async function () {
+      const statusEl = document.getElementById('status');
+      const saveBtn = document.getElementById('saveBtn');
+      if (!outputBytes) return;
+
+      saveBtn.disabled = true;
+      statusEl.textContent = 'Menyimpan video ke folder Documents / Download...';
+
+      try {
+        const Filesystem = window.Capacitor?.Plugins?.Filesystem;
+        if (Filesystem) {
+          const base64Data = uint8ToBase64(outputBytes);
+          const res = await Filesystem.writeFile({
+            path: outputFilename,
+            data: base64Data,
+            directory: 'DOCUMENTS'
+          });
+          statusEl.textContent = `Berhasil disimpan! Cek di File Manager > Documents > ${outputFilename}`;
+        } else {
+          const blob = new Blob([outputBytes.buffer], { type: 'video/mp4' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = outputFilename;
+          a.click();
+          statusEl.textContent = 'Unduhan browser dimulai.';
+        }
+      } catch (err) {
+        statusEl.textContent = 'Gagal menyimpan file: ' + (err?.message || err);
+      } finally {
+        saveBtn.disabled = false;
       }
     };
   </script>
