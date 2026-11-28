@@ -106,9 +106,7 @@
         const vf = [
           `eq=saturation=${satFactor}:brightness=${bright}`,
           curve,
-          `zscale=t=linear:npl=${npl}`,
-          `zscale=p=bt2020`,
-          `zscale=t=smpte2084:m=bt2020nc:r=tv`,
+          `colorspace=all=bt2020:trc=smpte2084:range=tv:fast=1`,
           `format=yuv420p10le`
         ].join(',');
 
