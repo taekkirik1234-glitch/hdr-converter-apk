@@ -94,10 +94,20 @@ jobs:
             echo "ANDROID_NDK_HOME=$NDK"
           } >> "$GITHUB_ENV"
 
+      # Runner memakai CMake 4.x, sedangkan CMakeLists x265 masih memakai policy lama (CMP0025/CMP0054 OLD).
+      # Pin ke CMake 3.31.x agar konfigurasi x265 stabil.
+      - name: Pin CMake 3.31.6
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user "cmake==3.31.6"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
       - name: Kompilasi x265 (10-bit) & FFmpeg untuk Android (arm64-v8a)
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          cmake --version
 
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
           export NDK="${ANDROID_NDK_HOME:-$SDK/ndk/${NDK_VERSION}}"
@@ -116,11 +126,16 @@ jobs:
           git clone --depth 1 --branch "${X265_TAG}" https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265" \
             || git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265"
 
-          cmake -S "$SRC/x265/source" -B "$SRC/x265-build" -G Ninja \
-            -DCMAKE_SYSTEM_NAME=Android \
-            -DCMAKE_SYSTEM_VERSION=$API \
-            -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a \
-            -DCMAKE_ANDROID_NDK="$NDK" \
+          # Toolchain file resmi NDK + arsitektur aarch64 dipaksa eksplisit,
+          # agar x265 tidak salah mendeteksi host x86_64 (itu sebabnya nasm ikut dicari di log).
+          # Output CMake disimpan ke file; jika gagal, tampilkan semua baris error + log diagnostik.
+          if ! cmake -S "$SRC/x265/source" -B "$SRC/x265-build" -G Ninja -Wno-dev \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-$API \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCROSS_COMPILE_ARM64=ON \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -129,7 +144,15 @@ jobs:
             -DENABLE_CLI=OFF \
             -DHIGH_BIT_DEPTH=ON \
             -DMAIN12=OFF \
-            -DENABLE_ASSEMBLY=OFF
+            -DENABLE_ASSEMBLY=OFF 2>&1 | tee /tmp/x265-cmake.log; then
+            echo "::group::Baris error CMake"
+            grep -n -B2 -A12 "CMake Error" /tmp/x265-cmake.log || echo "(tidak ada baris 'CMake Error' di stdout/stderr)"
+            echo "::endgroup::"
+            echo "::group::CMakeError.log / CMakeConfigureLog.yaml"
+            find "$SRC/x265-build" \( -name 'CMakeError.log' -o -name 'CMakeConfigureLog.yaml' \) -exec tail -n 80 {} \; || true
+            echo "::endgroup::"
+            exit 1
+          fi
           ninja -C "$SRC/x265-build"
           ninja -C "$SRC/x265-build" install
 
