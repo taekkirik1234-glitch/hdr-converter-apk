@@ -24,18 +24,144 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install dependensi dan salin mesin FFmpeg lokal
+      - name: Install dependensi dan siapkan proyek Android
         run: |
           npm install
-          npm install @ffmpeg/core@0.12.6
-          mkdir -p www/ffmpeg
-          cp node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.js www/ffmpeg/
-          cp node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.wasm www/ffmpeg/
-          cp node_modules/@ffmpeg/ffmpeg/dist/esm/worker.js www/ffmpeg/
-          cp node_modules/@ffmpeg/ffmpeg/dist/esm/const.js www/ffmpeg/
-          cp node_modules/@ffmpeg/ffmpeg/dist/esm/errors.js www/ffmpeg/
           npx cap add android
           npx cap sync android
+
+      - name: Konfigurasi Gradle & Native FFmpeg HDR10
+        run: |
+          cat << 'EOF' >> android/app/build.gradle
+          repositories {
+              maven { url 'https://jitpack.io' }
+          }
+          dependencies {
+              implementation 'com.github.arthenica:ffmpeg-kit:v6.0-2.LTS'
+          }
+          EOF
+
+      - name: Tambah Bridge Java Native FFmpeg & Galeri
+        run: |
+          PKG_DIR="android/app/src/main/java/com/hdrconverter/app"
+          mkdir -p "$PKG_DIR"
+          cat << 'EOF' > "$PKG_DIR/HdrNativePlugin.java"
+          package com.hdrconverter.app;
+
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.arthenica.ffmpegkit.FFmpegKit;
+          import com.arthenica.ffmpegkit.ReturnCode;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          @CapacitorPlugin(name = "HdrNative")
+          public class HdrNativePlugin extends Plugin {
+              @PluginMethod
+              public void convertToHdr10(PluginCall call) {
+                  String inputPath = call.getString("inputPath");
+                  String vf = call.getString("vf");
+                  String x265Params = call.getString("x265Params");
+                  String crf = call.getString("crf", "20");
+
+                  if (inputPath == null || vf == null || x265Params == null) {
+                      call.reject("Parameter tidak lengkap");
+                      return;
+                  }
+
+                  String cleanIn = inputPath.replace("file://", "");
+                  File outFile = new File(getContext().getCacheDir(), "hdr10_" + System.currentTimeMillis() + ".mp4");
+
+                  String[] cmd = new String[]{
+                      "-y", "-i", cleanIn,
+                      "-vf", vf,
+                      "-c:v", "libx265",
+                      "-preset", "fast",
+                      "-crf", crf,
+                      "-x265-params", x265Params,
+                      "-color_primaries", "bt2020",
+                      "-color_trc", "smpte2084",
+                      "-colorspace", "bt2020nc",
+                      "-color_range", "tv",
+                      "-tag:v", "hvc1",
+                      "-c:a", "copy",
+                      outFile.getAbsolutePath()
+                  };
+
+                  FFmpegKit.executeWithArgumentsAsync(cmd, session -> {
+                      if (ReturnCode.isSuccess(session.getReturnCode())) {
+                          try {
+                              String savedName = saveToGallery(outFile);
+                              outFile.delete();
+                              JSObject ret = new JSObject();
+                              ret.put("fileName", savedName);
+                              call.resolve(ret);
+                          } catch (Exception e) {
+                              call.reject("Gagal simpan ke Galeri: " + e.getMessage());
+                          }
+                      } else {
+                          call.reject("FFmpeg gagal: " + session.getFailStackTrace());
+                      }
+                  });
+              }
+
+              private String saveToGallery(File videoFile) throws Exception {
+                  String fileName = "HDR10_" + System.currentTimeMillis() + ".mp4";
+                  ContentValues values = new ContentValues();
+                  values.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
+                  values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/HDR10Converter");
+                      values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                  }
+
+                  Uri collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                  Uri itemUri = getContext().getContentResolver().insert(collection, values);
+                  if (itemUri == null) throw new Exception("MediaStore URI null");
+
+                  try (InputStream in = new FileInputStream(videoFile);
+                       OutputStream out = getContext().getContentResolver().openOutputStream(itemUri)) {
+                      byte[] buf = new byte[8192];
+                      int len;
+                      while ((len = in.read(buf)) > 0) {
+                          out.write(buf, 0, len);
+                      }
+                  }
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      values.clear();
+                      values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                      getContext().getContentResolver().update(itemUri, values, null, null);
+                  }
+                  return fileName;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG_DIR/MainActivity.java"
+          package com.hdrconverter.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(HdrNativePlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          EOF
 
       - name: Build Debug APK
         working-directory: android
