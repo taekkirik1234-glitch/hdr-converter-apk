@@ -33,11 +33,8 @@ jobs:
       - name: Konfigurasi Gradle & Native FFmpeg HDR10
         run: |
           cat << 'EOF' >> android/app/build.gradle
-          repositories {
-              maven { url 'https://jitpack.io' }
-          }
           dependencies {
-              implementation 'com.github.arthenica:ffmpeg-kit:v6.0-2.LTS'
+              implementation 'io.github.maitrungduc1410:ffmpeg-kit-full-gpl:6.0.1'
           }
           EOF
 
@@ -110,7 +107,7 @@ jobs:
                               call.reject("Gagal simpan ke Galeri: " + e.getMessage());
                           }
                       } else {
-                          call.reject("FFmpeg gagal: " + session.getFailStackTrace());
+                          call.reject("FFmpeg gagal: " + session.getAllLogsAsString());
                       }
                   });
               }
