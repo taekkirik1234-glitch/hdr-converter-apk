@@ -15,7 +15,8 @@
     .val { float: right; color: #38bdf8; }
     button { width: 100%; margin-top: 20px; padding: 14px; border: none; border-radius: 10px; background: #0284c7; color: white; font-size: 1rem; font-weight: 700; cursor: pointer; }
     button:disabled { background: #475569; cursor: not-allowed; }
-    #status { margin-top: 14px; font-size: 0.9rem; color: #cbd5e1; background: #0f172a; padding: 12px; border-radius: 8px; }
+    #status { margin-top: 14px; font-size: 0.9rem; color: #cbd5e1; background: #0f172a; padding: 12px; border-radius: 8px; word-break: break-word; }
+    #downloadLink { display: none; margin-top: 14px; text-align: center; padding: 12px; border-radius: 10px; background: #16a34a; color: white; font-weight: 700; text-decoration: none; }
   </style>
 </head>
 <body>
@@ -46,25 +47,93 @@
 
     <button id="processBtn" onclick="startProcess()">Proses ke HDR10</button>
     <div id="status">Pilih video terlebih dahulu untuk memulai.</div>
+    <a id="downloadLink" download="hasil_hdr.mp4">Unduh Video Hasil</a>
   </div>
 
-  <script>
-    function startProcess() {
+  <script type="module">
+    import { FFmpeg } from 'https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js';
+    import { fetchFile, toBlobURL } from 'https://unpkg.com/@ffmpeg/util@0.12.1/dist/esm/index.js';
+
+    let ffmpeg = null;
+
+    async function ensureFFmpeg(statusEl) {
+      if (ffmpeg && ffmpeg.loaded) return ffmpeg;
+      statusEl.textContent = 'Memuat mesin FFmpeg ke perangkat (pertama kali butuh internet)...';
+      ffmpeg = new FFmpeg();
+      const baseURL = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm';
+      await ffmpeg.load({
+        coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
+        wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
+      });
+      return ffmpeg;
+    }
+
+    window.startProcess = async function () {
       const file = document.getElementById('videoInput').files[0];
-      const status = document.getElementById('status');
+      const statusEl = document.getElementById('status');
+      const btn = document.getElementById('processBtn');
+      const dl = document.getElementById('downloadLink');
+
       if (!file) {
-        status.textContent = 'Silakan pilih file video terlebih dahulu.';
+        statusEl.textContent = 'Silakan pilih file video terlebih dahulu.';
         return;
       }
-      const params = {
-        look_mode: document.getElementById('lookMode').value,
-        npl: document.getElementById('npl').value,
-        highlight: document.getElementById('highlight').value,
-        exposure: document.getElementById('exposure').value,
-        saturation: document.getElementById('saturation').value
-      };
-      status.textContent = 'Siap memproses: ' + file.name + ' | Parameter: ' + JSON.stringify(params);
-    }
+
+      btn.disabled = true;
+      dl.style.display = 'none';
+
+      try {
+        const ff = await ensureFFmpeg(statusEl);
+        const satFactor = (parseFloat(document.getElementById('saturation').value) / 100).toFixed(3);
+        const hs = parseFloat(document.getElementById('highlight').value);
+        const lookMode = document.getElementById('lookMode').value;
+        const expVal = parseFloat(document.getElementById('exposure').value);
+
+        const p3Out = (0.90 + (hs / 100) * 0.09).toFixed(3);
+        const midOut = (0.75 + (hs / 100) * 0.06).toFixed(3);
+        const curve = lookMode === 'natural'
+          ? `curves=all='0/0 0.25/0.23 0.5/0.5 0.75/${midOut} 0.9/${(0.90 + (hs / 100) * 0.05).toFixed(3)} 1/1'`
+          : `curves=all='0/0 0.5/0.55 0.75/0.9 0.9/${p3Out} 1/1'`;
+
+        const bright = (expVal * 0.12).toFixed(3);
+        const vf = `eq=saturation=${satFactor}:brightness=${bright},${curve},format=yuv420p`;
+
+        statusEl.textContent = 'Menyiapkan file video...';
+        const inName = 'input_video.mp4';
+        const outName = 'output_video.mp4';
+        await ff.writeFile(inName, await fetchFile(file));
+
+        ff.on('progress', ({ progress }) => {
+          const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+          statusEl.textContent = `Memproses video di perangkat: ${pct}%...`;
+        });
+
+        statusEl.textContent = 'Sedang mengolah video... (jangan tutup aplikasi)';
+        await ff.exec([
+          '-i', inName,
+          '-vf', vf,
+          '-c:v', 'libx264',
+          '-preset', 'ultrafast',
+          '-crf', '22',
+          '-c:a', 'aac',
+          '-b:a', '128k',
+          outName
+        ]);
+
+        const data = await ff.readFile(outName);
+        const blob = new Blob([data.buffer], { type: 'video/mp4' });
+        const url = URL.createObjectURL(blob);
+
+        dl.href = url;
+        dl.download = `hdr_${file.name.replace(/\.[^/.]+$/, '')}.mp4`;
+        dl.style.display = 'block';
+        statusEl.textContent = 'Selesai! Silakan tekan tombol unduh di bawah.';
+      } catch (err) {
+        statusEl.textContent = 'Gagal memproses video: ' + (err?.message || err);
+      } finally {
+        btn.disabled = false;
+      }
+    };
   </script>
 </body>
 </html>
