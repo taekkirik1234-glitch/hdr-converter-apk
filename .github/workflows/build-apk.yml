@@ -30,7 +30,92 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Tambah Bridge Java Native Galeri
+      - name: Install Android NDK & build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nasm ninja-build cmake pkg-config yasm
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "ndk;26.3.11579264"
+
+      - name: Kompilasi x265 (10-bit) & FFmpeg untuk Android (arm64-v8a)
+        run: |
+          set -e
+          export NDK=$ANDROID_HOME/ndk/26.3.11579264
+          export TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64
+          export API=24
+          export TARGET=aarch64-linux-android
+          export CC=$TOOLCHAIN/bin/${TARGET}${API}-clang
+          export CXX=$TOOLCHAIN/bin/${TARGET}${API}-clang++
+          export AR=$TOOLCHAIN/bin/llvm-ar
+          export AS=$CC
+          export LD=$TOOLCHAIN/bin/ld.lld
+          export RANLIB=$TOOLCHAIN/bin/llvm-ranlib
+          export STRIP=$TOOLCHAIN/bin/llvm-strip
+          export SYSROOT=$TOOLCHAIN/sysroot
+
+          PREFIX=/tmp/hdr-build-out
+          SRC=/tmp/hdr-src
+          mkdir -p "$PREFIX" "$SRC"
+
+          # 1. Build libx265 High Bit Depth (10-bit)
+          git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265"
+          cmake -S "$SRC/x265/source" -B "$SRC/x265-build" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DCMAKE_SYSTEM_VERSION=$API \
+            -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a \
+            -DCMAKE_ANDROID_NDK=$NDK \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DENABLE_SHARED=OFF \
+            -DENABLE_CLI=OFF \
+            -DHIGH_BIT_DEPTH=ON \
+            -DMAIN12=OFF \
+            -DENABLE_ASSEMBLY=OFF
+          ninja -C "$SRC/x265-build"
+          ninja -C "$SRC/x265-build" install
+
+          # 2. Build FFmpeg dengan libx265 & zscale
+          git clone --depth 1 --branch n7.1 https://git.ffmpeg.org/ffmpeg.git "$SRC/ffmpeg"
+          cd "$SRC/ffmpeg"
+          PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" ./configure \
+            --prefix="$PREFIX" \
+            --target-os=android \
+            --arch=aarch64 \
+            --cpu=armv8-a \
+            --enable-cross-compile \
+            --cc="$CC" \
+            --cxx="$CXX" \
+            --ar="$AR" \
+            --ranlib="$RANLIB" \
+            --strip="$STRIP" \
+            --sysroot="$SYSROOT" \
+            --enable-gpl \
+            --enable-libx265 \
+            --enable-encoder=libx265 \
+            --enable-filter=eq,curves,scale,zscale,format \
+            --enable-protocol=file \
+            --enable-muxer=mp4 \
+            --enable-demuxer=mov,mp4,matroska,avi \
+            --enable-parser=h264,hevc,aac,mp3 \
+            --enable-decoder=h264,hevc,aac,mp3,pcm_s16le \
+            --disable-programs \
+            --enable-ffmpeg \
+            --disable-ffplay \
+            --disable-ffprobe \
+            --disable-doc \
+            --extra-cflags="-I$PREFIX/include -O2" \
+            --extra-ldflags="-L$PREFIX/lib" \
+            --extra-libs="-lx265 -lc++_static -lm"
+
+          make -j$(nproc)
+          make install
+
+          JNI_DIR="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI_DIR"
+          cp "$PREFIX/bin/ffmpeg" "$JNI_DIR/libffmpeg_hdr.so"
+          chmod 755 "$JNI_DIR/libffmpeg_hdr.so"
+
+      - name: Tambah Bridge Java Native HDR10 & Galeri
         run: |
           PKG_DIR="android/app/src/main/java/com/hdrconverter/app"
           mkdir -p "$PKG_DIR"
@@ -48,40 +133,113 @@ jobs:
           import com.getcapacitor.PluginCall;
           import com.getcapacitor.PluginMethod;
           import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.BufferedReader;
           import java.io.File;
           import java.io.FileInputStream;
           import java.io.FileOutputStream;
           import java.io.InputStream;
+          import java.io.InputStreamReader;
           import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
 
           @CapacitorPlugin(name = "HdrNative")
           public class HdrNativePlugin extends Plugin {
               @PluginMethod
               public void convertToHdr10(PluginCall call) {
                   String inputPath = call.getString("inputPath");
+                  String vf = call.getString("vf");
+                  String x265Params = call.getString("x265Params");
+                  String crf = call.getString("crf", "22");
+
                   if (inputPath == null || inputPath.isEmpty()) {
                       call.reject("Path video tidak ditemukan");
                       return;
                   }
 
                   new Thread(() -> {
+                      String nativeLibDir = getContext().getApplicationInfo().nativeLibraryDir;
+                      File ffmpegBin = new File(nativeLibDir, "libffmpeg_hdr.so");
                       File tempInput = new File(getContext().getCacheDir(), "input_" + System.currentTimeMillis() + ".mp4");
+                      File tempOutput = new File(getContext().getCacheDir(), "hdr10_" + System.currentTimeMillis() + ".mp4");
+
                       try {
+                          if (!ffmpegBin.exists()) {
+                              call.reject("Binary FFmpeg HDR10 tidak ditemukan di: " + ffmpegBin.getAbsolutePath());
+                              return;
+                          }
+
                           copyInputToCache(inputPath, tempInput);
                           if (!tempInput.exists() || tempInput.length() == 0) {
                               call.reject("File input kosong atau tidak dapat dibaca");
                               return;
                           }
-                          String savedName = saveToGallery(tempInput);
+
+                          List<String> cmd = new ArrayList<>();
+                          cmd.add(ffmpegBin.getAbsolutePath());
+                          cmd.add("-y");
+                          cmd.add("-i");
+                          cmd.add(tempInput.getAbsolutePath());
+                          if (vf != null && !vf.isEmpty()) {
+                              cmd.add("-vf");
+                              cmd.add(vf);
+                          }
+                          cmd.add("-c:v");
+                          cmd.add("libx265");
+                          cmd.add("-preset");
+                          cmd.add("superfast");
+                          cmd.add("-crf");
+                          cmd.add(crf);
+                          cmd.add("-pix_fmt");
+                          cmd.add("yuv420p10le");
+                          if (x265Params != null && !x265Params.isEmpty()) {
+                              cmd.add("-x265-params");
+                              cmd.add(x265Params);
+                          }
+                          cmd.add("-color_primaries");
+                          cmd.add("bt2020");
+                          cmd.add("-color_trc");
+                          cmd.add("smpte2084");
+                          cmd.add("-colorspace");
+                          cmd.add("bt2020nc");
+                          cmd.add("-color_range");
+                          cmd.add("tv");
+                          cmd.add("-tag:v");
+                          cmd.add("hvc1");
+                          cmd.add("-c:a");
+                          cmd.add("copy");
+                          cmd.add("-movflags");
+                          cmd.add("+faststart");
+                          cmd.add(tempOutput.getAbsolutePath());
+
+                          ProcessBuilder pb = new ProcessBuilder(cmd);
+                          pb.redirectErrorStream(true);
+                          Process proc = pb.start();
+
+                          StringBuilder logs = new StringBuilder();
+                          try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                              String line;
+                              while ((line = reader.readLine()) != null) {
+                                  if (logs.length() > 4000) logs.delete(0, logs.length() - 3500);
+                                  logs.append(line).append("\n");
+                              }
+                          }
+
+                          int exitCode = proc.waitFor();
+                          if (exitCode != 0 || !tempOutput.exists() || tempOutput.length() == 0) {
+                              call.reject("Proses FFmpeg HDR10 gagal (code " + exitCode + "): " + logs.toString());
+                              return;
+                          }
+
+                          String savedName = saveToGallery(tempOutput);
                           JSObject ret = new JSObject();
                           ret.put("fileName", savedName);
                           call.resolve(ret);
                       } catch (Exception e) {
-                          call.reject("Gagal memproses/menyimpan ke Galeri: " + e.getMessage());
+                          call.reject("Gagal memproses HDR10: " + e.getMessage());
                       } finally {
-                          if (tempInput.exists()) {
-                              tempInput.delete();
-                          }
+                          if (tempInput.exists()) tempInput.delete();
+                          if (tempOutput.exists()) tempOutput.delete();
                       }
                   }).start();
               }
