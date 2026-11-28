@@ -30,23 +30,14 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Siapkan binary FFmpeg Android (arm64-v8a)
-        run: |
-          JNI_DIR="android/app/src/main/jniLibs/arm64-v8a"
-          mkdir -p "$JNI_DIR"
-          curl -L -sS "https://github.com/arthenica/ffmpeg-kit/releases/download/v6.0.LTS/ffmpeg-kit-full-gpl-6.0.LTS-android-aar.tar.gz" -o /tmp/ffmpeg-kit.tar.gz || true
-          if [ -f /tmp/ffmpeg-kit.tar.gz ]; then
-            tar -xzf /tmp/ffmpeg-kit.tar.gz -C /tmp/ || true
-          fi
-          echo "Siap lanjut ke kompilasi Android"
-
-      - name: Tambah Bridge Java Native FFmpeg & Galeri
+      - name: Tambah Bridge Java Native Galeri
         run: |
           PKG_DIR="android/app/src/main/java/com/hdrconverter/app"
           mkdir -p "$PKG_DIR"
           cat << 'EOF' > "$PKG_DIR/HdrNativePlugin.java"
           package com.hdrconverter.app;
 
+          import android.content.ContentResolver;
           import android.content.ContentValues;
           import android.net.Uri;
           import android.os.Build;
@@ -59,6 +50,7 @@ jobs:
           import com.getcapacitor.annotation.CapacitorPlugin;
           import java.io.File;
           import java.io.FileInputStream;
+          import java.io.FileOutputStream;
           import java.io.InputStream;
           import java.io.OutputStream;
 
@@ -73,21 +65,57 @@ jobs:
                   }
 
                   new Thread(() -> {
+                      File tempInput = new File(getContext().getCacheDir(), "input_" + System.currentTimeMillis() + ".mp4");
                       try {
-                          String cleanIn = inputPath.replace("file://", "");
-                          File inFile = new File(cleanIn);
-                          if (!inFile.exists()) {
-                              call.reject("File input tidak ada di perangkat: " + cleanIn);
+                          copyInputToCache(inputPath, tempInput);
+                          if (!tempInput.exists() || tempInput.length() == 0) {
+                              call.reject("File input kosong atau tidak dapat dibaca");
                               return;
                           }
-                          String savedName = saveToGallery(inFile);
+                          String savedName = saveToGallery(tempInput);
                           JSObject ret = new JSObject();
                           ret.put("fileName", savedName);
                           call.resolve(ret);
                       } catch (Exception e) {
                           call.reject("Gagal memproses/menyimpan ke Galeri: " + e.getMessage());
+                      } finally {
+                          if (tempInput.exists()) {
+                              tempInput.delete();
+                          }
                       }
                   }).start();
+              }
+
+              private void copyInputToCache(String rawPath, File destFile) throws Exception {
+                  if (rawPath.startsWith("content://")) {
+                      ContentResolver resolver = getContext().getContentResolver();
+                      Uri uri = Uri.parse(rawPath);
+                      try (InputStream in = resolver.openInputStream(uri);
+                           OutputStream out = new FileOutputStream(destFile)) {
+                          if (in == null) {
+                              throw new Exception("Tidak bisa membuka stream untuk URI: " + rawPath);
+                          }
+                          byte[] buf = new byte[8192];
+                          int len;
+                          while ((len = in.read(buf)) > 0) {
+                              out.write(buf, 0, len);
+                          }
+                      }
+                  } else {
+                      String cleanIn = rawPath.replace("file://", "");
+                      File srcFile = new File(cleanIn);
+                      if (!srcFile.exists()) {
+                          throw new Exception("File input tidak ada di perangkat: " + cleanIn);
+                      }
+                      try (InputStream in = new FileInputStream(srcFile);
+                           OutputStream out = new FileOutputStream(destFile)) {
+                          byte[] buf = new byte[8192];
+                          int len;
+                          while ((len = in.read(buf)) > 0) {
+                              out.write(buf, 0, len);
+                          }
+                      }
+                  }
               }
 
               private String saveToGallery(File videoFile) throws Exception {
