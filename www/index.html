@@ -53,7 +53,7 @@
 
     <button id="processBtn" onclick="startProcess()">Proses ke HDR10</button>
     <div id="status">Pilih video terlebih dahulu untuk memulai.</div>
-    <button id="saveBtn" onclick="saveVideoToDevice()">Simpan Video Hasil ke HP</button>
+    <button id="saveBtn" onclick="saveVideoToDevice()">Simpan ke Galeri / Bagikan</button>
   </div>
 
   <script type="module">
@@ -141,9 +141,9 @@
         ]);
 
         outputBytes = await ff.readFile(outName);
-        outputFilename = `hdr_${Date.now()}_${file.name.replace(/\.[^/.]+$/, '')}.mp4`;
+        outputFilename = `HDR_${Date.now()}.mp4`;
         saveBtn.style.display = 'block';
-        statusEl.textContent = 'Selesai! Tekan tombol hijau di bawah untuk menyimpan video.';
+        statusEl.textContent = 'Selesai! Tekan tombol hijau untuk menyimpan ke Galeri.';
       } catch (err) {
         statusEl.textContent = 'Gagal memproses video: ' + (err?.message || err);
       } finally {
@@ -157,28 +157,45 @@
       if (!outputBytes) return;
 
       saveBtn.disabled = true;
-      statusEl.textContent = 'Menyimpan video ke folder Documents / Download...';
+      statusEl.textContent = 'Menyimpan video ke folder Movies...';
 
       try {
         const Filesystem = window.Capacitor?.Plugins?.Filesystem;
+        const Share = window.Capacitor?.Plugins?.Share;
+
         if (Filesystem) {
           const base64Data = uint8ToBase64(outputBytes);
-          const res = await Filesystem.writeFile({
-            path: outputFilename,
-            data: base64Data,
-            directory: 'DOCUMENTS'
-          });
-          statusEl.textContent = `Berhasil disimpan! Cek di File Manager > Documents > ${outputFilename}`;
-        } else {
-          const blob = new Blob([outputBytes.buffer], { type: 'video/mp4' });
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = outputFilename;
-          a.click();
-          statusEl.textContent = 'Unduhan browser dimulai.';
+          let savedUri = '';
+
+          try {
+            const res = await Filesystem.writeFile({
+              path: `Movies/HDRConverter/${outputFilename}`,
+              data: base64Data,
+              directory: 'EXTERNAL_STORAGE',
+              recursive: true
+            });
+            savedUri = res.uri;
+            statusEl.textContent = `Tersimpan di Galeri (Folder Movies/HDRConverter/${outputFilename})`;
+          } catch (e) {
+            const res = await Filesystem.writeFile({
+              path: outputFilename,
+              data: base64Data,
+              directory: 'CACHE'
+            });
+            savedUri = res.uri;
+            statusEl.textContent = 'Pilih aplikasi Galeri / File Manager untuk menyimpan video.';
+          }
+
+          if (Share && savedUri) {
+            await Share.share({
+              title: 'Simpan Video HDR',
+              url: savedUri,
+              dialogTitle: 'Simpan ke Galeri atau Bagikan'
+            });
+          }
         }
       } catch (err) {
-        statusEl.textContent = 'Gagal menyimpan file: ' + (err?.message || err);
+        statusEl.textContent = 'Info penyimpanan: ' + (err?.message || err);
       } finally {
         saveBtn.disabled = false;
       }
