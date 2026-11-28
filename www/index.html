@@ -1,133 +1,576 @@
-<!DOCTYPE html>
-<html lang="id">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HDR10 Converter</title>
-  <style>
-    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
-    .card { max-width: 480px; margin: 0 auto; background: #1e293b; border-radius: 16px; padding: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
-    h1 { font-size: 1.35rem; margin: 0 0 6px; }
-    p.sub { color: #94a3b8; font-size: 0.9rem; margin: 0 0 18px; }
-    label { display: block; font-size: 0.9rem; margin: 14px 0 6px; font-weight: 600; }
-    select, input[type="range"] { width: 100%; box-sizing: border-box; }
-    select { padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; }
-    .val { float: right; color: #38bdf8; }
-    button { width: 100%; margin-top: 16px; padding: 14px; border: none; border-radius: 10px; background: #0284c7; color: white; font-size: 1rem; font-weight: 700; cursor: pointer; }
-    button:disabled { background: #475569; cursor: not-allowed; }
-    #pickBtn { background: #334155; margin-top: 6px; }
-    #status { margin-top: 14px; font-size: 0.9rem; color: #cbd5e1; background: #0f172a; padding: 12px; border-radius: 8px; word-break: break-word; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>HDR10 Video Converter</h1>
-    <p class="sub">HEVC 10-bit HDR10 (BT.2020 / PQ) • Otomatis Masuk Galeri</p>
+name: Build Android APK
 
-    <label>Pilih Video (SDR)</label>
-    <button id="pickBtn" type="button" onclick="pickVideo()">Pilih Video dari Galeri</button>
-    <div id="fileLabel" style="font-size:0.85rem;color:#94a3b8;margin-top:6px;">Belum ada video dipilih</div>
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
-    <label>Mode Tampilan (Look)</label>
-    <select id="lookMode">
-      <option value="boost">Boost (Highlight Agresif)</option>
-      <option value="natural">Natural (Kurva Landai)</option>
-    </select>
+env:
+  NDK_VERSION: "26.3.11579264"
+  ANDROID_API: "24"
+  X265_TAG: "4.1"
+  FFMPEG_TAG: "n7.1"
 
-    <label>Kekuatan Silau / NPL <span class="val" id="nplVal">3000</span></label>
-    <input type="range" id="npl" min="1000" max="4000" step="200" value="3000" oninput="nplVal.textContent=this.value" />
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
 
-    <label>Highlight Boost <span class="val" id="hlVal">50</span></label>
-    <input type="range" id="highlight" min="0" max="100" value="50" oninput="hlVal.textContent=this.value" />
+    steps:
+      - name: Checkout kode
+        uses: actions/checkout@v4
 
-    <label>Exposure (Stops) <span class="val" id="expVal">0.0</span></label>
-    <input type="range" id="exposure" min="-2" max="2" step="0.1" value="0" oninput="expVal.textContent=parseFloat(this.value).toFixed(1)" />
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
-    <label>Saturasi (%) <span class="val" id="satVal">100%</span></label>
-    <input type="range" id="saturation" min="50" max="180" value="100" oninput="satVal.textContent=this.value+'%'" />
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
 
-    <button id="processBtn" onclick="startProcess()">Proses & Simpan ke Galeri</button>
-    <div id="status">Pilih video terlebih dahulu untuk memulai.</div>
-  </div>
+      - name: Install dependensi dan siapkan proyek Android
+        run: |
+          set -euo pipefail
+          npm install
+          npm run build --if-present
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
 
-  <script>
-    let selectedPath = null;
+      # Binary FFmpeg di-cache supaya build berikutnya tidak perlu kompilasi ulang (~20-40 menit).
+      # Naikkan angka "v1" pada key jika Anda mengubah flag kompilasi.
+      - name: Cache binary FFmpeg HDR10
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: /tmp/hdr-cache
+          key: ffmpeg-hdr10-${{ env.FFMPEG_TAG }}-x265-${{ env.X265_TAG }}-ndk-${{ env.NDK_VERSION }}-api${{ env.ANDROID_API }}-v1
 
-    async function pickVideo() {
-      const statusEl = document.getElementById('status');
-      try {
-        const FilePicker = window.Capacitor?.Plugins?.FilePicker;
-        if (!FilePicker) {
-          statusEl.textContent = 'Plugin FilePicker tidak ditemukan.';
-          return;
-        }
-        const res = await FilePicker.pickVideos({ limit: 1 });
-        if (res.files && res.files.length > 0) {
-          selectedPath = res.files[0].path;
-          document.getElementById('fileLabel').textContent = 'Terpilih: ' + res.files[0].name;
-          statusEl.textContent = 'Video siap diproses menjadi HDR10 10-bit.';
-        }
-      } catch (err) {
-        statusEl.textContent = 'Batal memilih video: ' + (err?.message || err);
-      }
-    }
+      - name: Install Android NDK & build tools
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nasm ninja-build cmake pkg-config yasm unzip curl git make
 
-    async function startProcess() {
-      const statusEl = document.getElementById('status');
-      const btn = document.getElementById('processBtn');
-      const HdrNative = window.Capacitor?.Plugins?.HdrNative;
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          mkdir -p "$SDK"
 
-      if (!selectedPath) {
-        statusEl.textContent = 'Silakan pilih video terlebih dahulu.';
-        return;
-      }
-      if (!HdrNative) {
-        statusEl.textContent = 'Mesin native HDR10 belum siap.';
-        return;
-      }
+          # Pastikan direktori SDK bisa ditulis oleh user runner
+          if [ ! -w "$SDK" ] || { [ -d "$SDK/ndk" ] && [ ! -w "$SDK/ndk" ]; }; then
+            sudo chown -R "$(id -u):$(id -g)" "$SDK"
+          fi
 
-      btn.disabled = true;
-      statusEl.textContent = 'Sedang meng-encode HEVC 10-bit HDR10 di HP... proses ini memakan waktu beberapa menit tergantung durasi & resolusi video.';
+          # sdkmanager TIDAK ada di PATH, selalu panggil lewat path lengkap
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            mkdir -p "$SDK/cmdline-tools"
+            curl -L -sS "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdlinetools.zip
+            rm -rf /tmp/cmdline-tools-extract
+            unzip -q /tmp/cmdlinetools.zip -d /tmp/cmdline-tools-extract
+            rm -rf "$SDK/cmdline-tools/latest"
+            mv /tmp/cmdline-tools-extract/cmdline-tools "$SDK/cmdline-tools/latest"
+          fi
 
-      try {
-        const npl = parseInt(document.getElementById('npl').value, 10);
-        const hs = parseFloat(document.getElementById('highlight').value);
-        const expVal = parseFloat(document.getElementById('exposure').value);
-        const satFactor = (parseFloat(document.getElementById('saturation').value) / 100).toFixed(3);
-        const lookMode = document.getElementById('lookMode').value;
+          # "yes |" menghasilkan SIGPIPE (exit 141) saat sdkmanager selesai, jadi abaikan exit code-nya
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK" "ndk;${NDK_VERSION}"
 
-        const p3Out = (0.90 + (hs / 100) * 0.09).toFixed(3);
-        const midOut = (0.75 + (hs / 100) * 0.06).toFixed(3);
-        const curve = lookMode === 'natural'
-          ? `curves=all='0/0 0.25/0.23 0.5/0.5 0.75/${midOut} 0.9/${(0.90 + (hs / 100) * 0.05).toFixed(3)} 1/1'`
-          : `curves=all='0/0 0.5/0.55 0.75/0.9 0.9/${p3Out} 1/1'`;
+          NDK="$SDK/ndk/${NDK_VERSION}"
+          if [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+            echo "NDK tidak ditemukan di $NDK"
+            ls -la "$SDK/ndk" || true
+            exit 1
+          fi
 
-        const bright = (expVal * 0.12).toFixed(3);
-        const vf = [
-          `eq=saturation=${satFactor}:brightness=${bright}`,
-          curve,
-          `colorspace=all=bt2020:trc=smpte2084:range=tv:fast=1`,
-          `format=yuv420p10le`
-        ].join(',');
+          # Simpan variabel untuk step berikutnya
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "ANDROID_NDK_HOME=$NDK"
+          } >> "$GITHUB_ENV"
 
-        const maxCll = Math.min(4000, Math.round(npl * 0.85));
-        const maxFall = Math.min(1000, Math.round(npl * 0.25));
-        const x265Params = `hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${npl * 10000},50):max-cll=${maxCll},${maxFall}`;
+      # Runner memakai CMake 4.x, sedangkan CMakeLists x265 masih memakai policy lama (CMP0025/CMP0054 OLD).
+      # Pin ke CMake 3.31.x agar konfigurasi x265 stabil.
+      - name: Pin CMake 3.31.6
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user "cmake==3.31.6"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-        const res = await HdrNative.convertToHdr10({
-          inputPath: selectedPath,
-          vf: vf,
-          x265Params: x265Params,
-          crf: '22'
-        });
+      - name: Kompilasi x265 (10-bit) & FFmpeg untuk Android (arm64-v8a)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cmake --version
 
-        statusEl.textContent = `Selesai! Video HDR10 (${res.fileName}) sudah tersimpan ke Galeri (Movies/HDR10Converter).`;
-      } catch (err) {
-        statusEl.textContent = 'Gagal memproses HDR10: ' + (err?.message || err);
-      } finally {
-        btn.disabled = false;
-      }
-    }
-  </script>
-</body>
-</html>
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          export NDK="${ANDROID_NDK_HOME:-$SDK/ndk/${NDK_VERSION}}"
+          export TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          export API="${ANDROID_API}"
+          export TARGET=aarch64-linux-android
+
+          PREFIX=/tmp/hdr-build-out
+          SRC=/tmp/hdr-src
+          OUT=/tmp/hdr-cache
+          rm -rf "$PREFIX" "$SRC" "$OUT"
+          # Direktori pkgconfig HARUS dibuat sebelum menulis x265.pc
+          mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$SRC" "$OUT"
+
+          # ---------- x265 (10-bit only, statis) ----------
+          git clone --depth 1 --branch "${X265_TAG}" https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265" \
+            || git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265"
+
+          # Toolchain file resmi NDK + arsitektur aarch64 dipaksa eksplisit,
+          # agar x265 tidak salah mendeteksi host x86_64 (itu sebabnya nasm ikut dicari di log).
+          # Output CMake disimpan ke file; jika gagal, tampilkan semua baris error + log diagnostik.
+          if ! cmake -S "$SRC/x265/source" -B "$SRC/x265-build" -G Ninja -Wno-dev \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-$API \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCROSS_COMPILE_ARM64=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_SHARED=OFF \
+            -DENABLE_CLI=OFF \
+            -DHIGH_BIT_DEPTH=ON \
+            -DMAIN12=OFF \
+            -DENABLE_ASSEMBLY=OFF 2>&1 | tee /tmp/x265-cmake.log; then
+            echo "::group::Baris error CMake"
+            grep -n -B2 -A12 "CMake Error" /tmp/x265-cmake.log || echo "(tidak ada baris 'CMake Error' di stdout/stderr)"
+            echo "::endgroup::"
+            echo "::group::CMakeError.log / CMakeConfigureLog.yaml"
+            find "$SRC/x265-build" \( -name 'CMakeError.log' -o -name 'CMakeConfigureLog.yaml' \) -exec tail -n 80 {} \; || true
+            echo "::endgroup::"
+            exit 1
+          fi
+          ninja -C "$SRC/x265-build"
+          ninja -C "$SRC/x265-build" install
+
+          test -f "$PREFIX/lib/libx265.a" || { echo "libx265.a tidak ditemukan"; find "$PREFIX" -name 'libx265*'; exit 1; }
+
+          # Tulis x265.pc sendiri (valid untuk NDK clang + libc++ statis)
+          cat > "$PREFIX/lib/pkgconfig/x265.pc" << EOF
+          prefix=${PREFIX}
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: x265
+          Description: H.265/HEVC video encoder
+          Version: 4.1
+          Libs: -L\${libdir} -lx265
+          Libs.private: -lc++_static -lc++abi -lm -ldl
+          Cflags: -I\${includedir}
+          EOF
+
+          # Hindari pkg-config milik host ikut terbaca
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          echo "--- isi x265.pc ---"
+          cat "$PREFIX/lib/pkgconfig/x265.pc"
+          pkg-config --exists x265 || { echo "pkg-config tidak menemukan x265"; exit 1; }
+          echo "--- pkg-config --static ---"
+          pkg-config --static --cflags --libs x265
+
+          # ---------- FFmpeg ----------
+          export CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
+          export CXX="$TOOLCHAIN/bin/${TARGET}${API}-clang++"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export NM="$TOOLCHAIN/bin/llvm-nm"
+          export SYSROOT="$TOOLCHAIN/sysroot"
+
+          git clone --depth 1 --branch "${FFMPEG_TAG}" https://git.ffmpeg.org/ffmpeg.git "$SRC/ffmpeg" \
+            || git clone --depth 1 --branch "${FFMPEG_TAG}" https://github.com/FFmpeg/FFmpeg.git "$SRC/ffmpeg"
+          cd "$SRC/ffmpeg"
+
+          # Catatan: filter zscale butuh libzimg (tidak dikompilasi di sini), jadi tidak di-enable.
+          # Filter eq, curves, scale, format, colorspace tersedia secara default.
+          ./configure \
+            --prefix="$PREFIX" \
+            --target-os=android \
+            --arch=aarch64 \
+            --cpu=armv8-a \
+            --enable-cross-compile \
+            --pkg-config=pkg-config \
+            --pkg-config-flags="--static" \
+            --cc="$CC" \
+            --cxx="$CXX" \
+            --ar="$AR" \
+            --nm="$NM" \
+            --ranlib="$RANLIB" \
+            --strip="$STRIP" \
+            --sysroot="$SYSROOT" \
+            --enable-gpl \
+            --enable-pic \
+            --enable-libx265 \
+            --disable-encoders \
+            --enable-encoder=libx265 \
+            --enable-zlib \
+            --disable-autodetect \
+            --disable-network \
+            --disable-doc \
+            --disable-debug \
+            --disable-shared \
+            --enable-static \
+            --disable-programs \
+            --enable-ffmpeg \
+            --extra-cflags="-I$PREFIX/include -O2 -fPIE" \
+            --extra-ldflags="-L$PREFIX/lib -pie -Wl,-z,max-page-size=16384" \
+            --extra-libs="-lc++_static -lc++abi -lm -ldl"
+
+          make -j"$(nproc)"
+
+          cp "$SRC/ffmpeg/ffmpeg" "$OUT/libffmpeg_hdr.so"
+          "$STRIP" "$OUT/libffmpeg_hdr.so"
+          chmod 755 "$OUT/libffmpeg_hdr.so"
+
+          echo "--- verifikasi binary ---"
+          "$TOOLCHAIN/bin/llvm-readelf" -h "$OUT/libffmpeg_hdr.so" | grep -E "Class|Machine|Type"
+          "$TOOLCHAIN/bin/llvm-readelf" -d "$OUT/libffmpeg_hdr.so" | grep NEEDED || true
+          if "$TOOLCHAIN/bin/llvm-readelf" -d "$OUT/libffmpeg_hdr.so" | grep -q "libc++_shared"; then
+            echo "Binary bergantung pada libc++_shared.so (tidak akan ada di perangkat)"
+            exit 1
+          fi
+          ls -lh "$OUT/libffmpeg_hdr.so"
+
+      - name: Salin binary FFmpeg ke jniLibs
+        run: |
+          set -euo pipefail
+          test -f /tmp/hdr-cache/libffmpeg_hdr.so
+          JNI_DIR="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI_DIR"
+          cp /tmp/hdr-cache/libffmpeg_hdr.so "$JNI_DIR/libffmpeg_hdr.so"
+          chmod 755 "$JNI_DIR/libffmpeg_hdr.so"
+          ls -lh "$JNI_DIR"
+
+      - name: Patch konfigurasi Gradle & Manifest Android
+        run: |
+          set -euo pipefail
+
+          # Binary di jniLibs harus diekstrak ke nativeLibraryDir agar bisa dieksekusi via ProcessBuilder
+          if ! grep -q "useLegacyPackaging" android/app/build.gradle; then
+            cat >> android/app/build.gradle << 'EOF'
+
+          android {
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+          }
+          EOF
+          fi
+
+          # Binary dikompilasi untuk API 24, samakan minSdk
+          if [ -f android/variables.gradle ]; then
+            sed -i -E 's/minSdkVersion = [0-9]+/minSdkVersion = 24/' android/variables.gradle
+          fi
+
+          # Izin tulis penyimpanan untuk Android 9 ke bawah (Android 10+ memakai MediaStore tanpa izin)
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q "WRITE_EXTERNAL_STORAGE" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    <application|' "$MANIFEST"
+          fi
+
+          grep -q "com.hdrconverter.app" android/app/build.gradle \
+            || echo "::warning::applicationId/namespace di android/app/build.gradle bukan com.hdrconverter.app. Pastikan appId di capacitor.config sama."
+
+      - name: Tambah Bridge Java Native HDR10 & Galeri
+        run: |
+          set -euo pipefail
+          JAVA_ROOT="android/app/src/main/java"
+          PKG_DIR="$JAVA_ROOT/com/hdrconverter/app"
+          mkdir -p "$PKG_DIR"
+
+          # Hapus MainActivity bawaan Capacitor (Java/Kotlin, di package mana pun) agar tidak duplikat
+          find "$JAVA_ROOT" -type f \( -name 'MainActivity.java' -o -name 'MainActivity.kt' \) -delete
+
+          cat << 'EOF' > "$PKG_DIR/HdrNativePlugin.java"
+          package com.hdrconverter.app;
+
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          @CapacitorPlugin(name = "HdrNative")
+          public class HdrNativePlugin extends Plugin {
+
+              // Metadata HDR10 default (BT.2020 / PQ, mastering display P3-D65 1000 nits, MaxCLL 1000 / MaxFALL 400)
+              private static final String DEFAULT_X265_PARAMS =
+                  "hdr10=1:hdr10-opt=1:repeat-headers=1:open-gop=0"
+                  + ":colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited"
+                  + ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"
+                  + ":max-cll=1000,400";
+
+              @PluginMethod
+              public void convertToHdr10(PluginCall call) {
+                  final String inputPath = call.getString("inputPath");
+                  final String vf = call.getString("vf");
+                  final String x265ParamsArg = call.getString("x265Params");
+                  final String crf = call.getString("crf", "22");
+                  final String preset = call.getString("preset", "superfast");
+
+                  if (inputPath == null || inputPath.isEmpty()) {
+                      call.reject("Path video tidak ditemukan");
+                      return;
+                  }
+
+                  final String x265Params = (x265ParamsArg != null && !x265ParamsArg.isEmpty())
+                      ? x265ParamsArg
+                      : DEFAULT_X265_PARAMS;
+
+                  new Thread(() -> {
+                      String nativeLibDir = getContext().getApplicationInfo().nativeLibraryDir;
+                      File ffmpegBin = new File(nativeLibDir, "libffmpeg_hdr.so");
+                      long stamp = System.currentTimeMillis();
+                      File tempInput = new File(getContext().getCacheDir(), "input_" + stamp + ".mp4");
+                      File tempOutput = new File(getContext().getCacheDir(), "hdr10_" + stamp + ".mp4");
+
+                      try {
+                          if (!ffmpegBin.exists()) {
+                              call.reject("Binary FFmpeg HDR10 tidak ditemukan di: " + ffmpegBin.getAbsolutePath());
+                              return;
+                          }
+                          if (!ffmpegBin.canExecute()) {
+                              ffmpegBin.setExecutable(true);
+                          }
+
+                          // content://... wajib disalin dulu ke cache sebelum dibaca oleh binary FFmpeg
+                          copyInputToCache(inputPath, tempInput);
+                          if (!tempInput.exists() || tempInput.length() == 0) {
+                              call.reject("File input kosong atau tidak dapat dibaca");
+                              return;
+                          }
+
+                          List<String> cmd = new ArrayList<>();
+                          cmd.add(ffmpegBin.getAbsolutePath());
+                          cmd.add("-hide_banner");
+                          cmd.add("-nostdin");
+                          cmd.add("-y");
+                          cmd.add("-i");
+                          cmd.add(tempInput.getAbsolutePath());
+                          cmd.add("-map");
+                          cmd.add("0:v:0");
+                          cmd.add("-map");
+                          cmd.add("0:a?");
+                          cmd.add("-sn");
+                          cmd.add("-dn");
+                          if (vf != null && !vf.isEmpty()) {
+                              cmd.add("-vf");
+                              cmd.add(vf);
+                          }
+                          cmd.add("-c:v");
+                          cmd.add("libx265");
+                          cmd.add("-preset");
+                          cmd.add(preset);
+                          cmd.add("-crf");
+                          cmd.add(crf);
+                          cmd.add("-pix_fmt");
+                          cmd.add("yuv420p10le");
+                          cmd.add("-x265-params");
+                          cmd.add(x265Params);
+                          cmd.add("-color_primaries");
+                          cmd.add("bt2020");
+                          cmd.add("-color_trc");
+                          cmd.add("smpte2084");
+                          cmd.add("-colorspace");
+                          cmd.add("bt2020nc");
+                          cmd.add("-color_range");
+                          cmd.add("tv");
+                          cmd.add("-tag:v");
+                          cmd.add("hvc1");
+                          cmd.add("-c:a");
+                          cmd.add("copy");
+                          cmd.add("-movflags");
+                          cmd.add("+faststart");
+                          cmd.add(tempOutput.getAbsolutePath());
+
+                          ProcessBuilder pb = new ProcessBuilder(cmd);
+                          pb.redirectErrorStream(true);
+                          Process proc = pb.start();
+
+                          StringBuilder logs = new StringBuilder();
+                          try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                              String line;
+                              while ((line = reader.readLine()) != null) {
+                                  if (logs.length() > 4000) logs.delete(0, logs.length() - 3500);
+                                  logs.append(line).append("\n");
+                              }
+                          }
+
+                          int exitCode = proc.waitFor();
+                          if (exitCode != 0 || !tempOutput.exists() || tempOutput.length() == 0) {
+                              call.reject("Proses FFmpeg HDR10 gagal (code " + exitCode + "): " + logs.toString());
+                              return;
+                          }
+
+                          JSObject ret = saveToGallery(tempOutput);
+                          call.resolve(ret);
+                      } catch (Exception e) {
+                          call.reject("Gagal memproses HDR10: " + e.getMessage());
+                      } finally {
+                          if (tempInput.exists()) tempInput.delete();
+                          if (tempOutput.exists()) tempOutput.delete();
+                      }
+                  }).start();
+              }
+
+              private String normalizePath(String raw) {
+                  String p = raw.trim();
+                  if (p.startsWith("content://")) {
+                      return p;
+                  }
+                  // URL hasil Capacitor.convertFileSrc, misal http://localhost/_capacitor_file_/storage/...
+                  int idx = p.indexOf("/_capacitor_file_");
+                  if (idx >= 0) {
+                      p = p.substring(idx + "/_capacitor_file_".length());
+                  }
+                  if (p.startsWith("file://")) {
+                      p = Uri.decode(p.substring("file://".length()));
+                  }
+                  return p;
+              }
+
+              private void copyStream(InputStream in, OutputStream out) throws Exception {
+                  byte[] buf = new byte[64 * 1024];
+                  int len;
+                  while ((len = in.read(buf)) > 0) {
+                      out.write(buf, 0, len);
+                  }
+                  out.flush();
+              }
+
+              private void copyInputToCache(String rawPath, File destFile) throws Exception {
+                  String path = normalizePath(rawPath);
+                  if (path.startsWith("content://")) {
+                      ContentResolver resolver = getContext().getContentResolver();
+                      Uri uri = Uri.parse(path);
+                      try (InputStream in = resolver.openInputStream(uri);
+                           OutputStream out = new FileOutputStream(destFile)) {
+                          if (in == null) {
+                              throw new Exception("Tidak bisa membuka stream untuk URI: " + path);
+                          }
+                          copyStream(in, out);
+                      }
+                  } else {
+                      File srcFile = new File(path);
+                      if (!srcFile.exists()) {
+                          throw new Exception("File input tidak ada di perangkat: " + path);
+                      }
+                      try (InputStream in = new FileInputStream(srcFile);
+                           OutputStream out = new FileOutputStream(destFile)) {
+                          copyStream(in, out);
+                      }
+                  }
+              }
+
+              private JSObject saveToGallery(File videoFile) throws Exception {
+                  String fileName = "HDR10_" + System.currentTimeMillis() + ".mp4";
+                  ContentResolver resolver = getContext().getContentResolver();
+                  ContentValues values = new ContentValues();
+                  values.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
+                  values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+
+                  Uri itemUri;
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/HDR10Converter");
+                      values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                      Uri collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                      itemUri = resolver.insert(collection, values);
+                      if (itemUri == null) throw new Exception("MediaStore URI null");
+
+                      try (InputStream in = new FileInputStream(videoFile);
+                           OutputStream out = resolver.openOutputStream(itemUri)) {
+                          if (out == null) throw new Exception("Tidak bisa membuka output stream MediaStore");
+                          copyStream(in, out);
+                      } catch (Exception e) {
+                          resolver.delete(itemUri, null, null);
+                          throw e;
+                      }
+
+                      values.clear();
+                      values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                      resolver.update(itemUri, values, null, null);
+                  } else {
+                      // Android 9 ke bawah: tulis langsung ke Movies/HDR10Converter lalu daftarkan ke MediaStore
+                      File dir = new File(
+                          Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                          "HDR10Converter"
+                      );
+                      if (!dir.exists() && !dir.mkdirs()) {
+                          throw new Exception("Gagal membuat folder " + dir.getAbsolutePath());
+                      }
+                      File dest = new File(dir, fileName);
+                      try (InputStream in = new FileInputStream(videoFile);
+                           OutputStream out = new FileOutputStream(dest)) {
+                          copyStream(in, out);
+                      }
+                      values.put(MediaStore.Video.Media.DATA, dest.getAbsolutePath());
+                      itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                      if (itemUri == null) throw new Exception("MediaStore URI null");
+                  }
+
+                  JSObject ret = new JSObject();
+                  ret.put("fileName", fileName);
+                  ret.put("uri", itemUri.toString());
+                  return ret;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG_DIR/MainActivity.java"
+          package com.hdrconverter.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(HdrNativePlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload hasil APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: hdr-converter-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
