@@ -10,28 +10,23 @@
     h1 { font-size: 1.35rem; margin: 0 0 6px; }
     p.sub { color: #94a3b8; font-size: 0.9rem; margin: 0 0 18px; }
     label { display: block; font-size: 0.9rem; margin: 14px 0 6px; font-weight: 600; }
-    input[type="file"], select, input[type="range"] { width: 100%; box-sizing: border-box; }
+    select, input[type="range"] { width: 100%; box-sizing: border-box; }
     select { padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; }
     .val { float: right; color: #38bdf8; }
-    button { width: 100%; margin-top: 20px; padding: 14px; border: none; border-radius: 10px; background: #0284c7; color: white; font-size: 1rem; font-weight: 700; cursor: pointer; }
+    button { width: 100%; margin-top: 16px; padding: 14px; border: none; border-radius: 10px; background: #0284c7; color: white; font-size: 1rem; font-weight: 700; cursor: pointer; }
     button:disabled { background: #475569; cursor: not-allowed; }
-    #saveBtn { display: none; background: #16a34a; margin-top: 14px; }
+    #pickBtn { background: #334155; margin-top: 6px; }
     #status { margin-top: 14px; font-size: 0.9rem; color: #cbd5e1; background: #0f172a; padding: 12px; border-radius: 8px; word-break: break-word; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>HDR10 Video Converter</h1>
-    <p class="sub">Proses 100% offline langsung di perangkat</p>
+    <p class="sub">HEVC 10-bit HDR10 Asli • Otomatis Masuk Galeri</p>
 
     <label>Pilih Video (SDR)</label>
-    <input type="file" id="videoInput" accept="video/*" />
-
-    <label>Resolusi & Kecepatan</label>
-    <select id="resMode">
-      <option value="720">720p (Cepat & Hemat RAM)</option>
-      <option value="orig">Asli (Lebih Lambat)</option>
-    </select>
+    <button id="pickBtn" type="button" onclick="pickVideo()">Pilih Video dari Galeri</button>
+    <div id="fileLabel" style="font-size:0.85rem;color:#94a3b8;margin-top:6px;">Belum ada video dipilih</div>
 
     <label>Mode Tampilan (Look)</label>
     <select id="lookMode">
@@ -51,63 +46,55 @@
     <label>Saturasi (%) <span class="val" id="satVal">100%</span></label>
     <input type="range" id="saturation" min="50" max="180" value="100" oninput="satVal.textContent=this.value+'%'" />
 
-    <button id="processBtn" onclick="startProcess()">Proses ke HDR10</button>
+    <button id="processBtn" onclick="startProcess()">Proses & Simpan ke Galeri</button>
     <div id="status">Pilih video terlebih dahulu untuk memulai.</div>
-    <button id="saveBtn" onclick="saveVideoToDevice()">Simpan ke Galeri / Bagikan</button>
   </div>
 
-  <script type="module">
-    import { FFmpeg } from 'https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js';
-    import { fetchFile } from 'https://unpkg.com/@ffmpeg/util@0.12.1/dist/esm/index.js';
+  <script>
+    let selectedPath = null;
 
-    let ffmpeg = null;
-    let outputBytes = null;
-    let outputFilename = 'hasil_hdr.mp4';
-
-    async function ensureFFmpeg(statusEl) {
-      if (ffmpeg && ffmpeg.loaded) return ffmpeg;
-      statusEl.textContent = 'Menyiapkan mesin FFmpeg lokal...';
-      ffmpeg = new FFmpeg();
-      const base = new URL('./ffmpeg/', window.location.href).href;
-      await ffmpeg.load({
-        coreURL: `${base}ffmpeg-core.js`,
-        wasmURL: `${base}ffmpeg-core.wasm`,
-        classWorkerURL: `${base}worker.js`,
-      });
-      return ffmpeg;
-    }
-
-    function uint8ToBase64(bytes) {
-      let binary = '';
-      const chunk = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunk) {
-        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    async function pickVideo() {
+      const statusEl = document.getElementById('status');
+      try {
+        const FilePicker = window.Capacitor?.Plugins?.FilePicker;
+        if (!FilePicker) {
+          statusEl.textContent = 'Plugin FilePicker tidak ditemukan.';
+          return;
+        }
+        const res = await FilePicker.pickVideos({ limit: 1 });
+        if (res.files && res.files.length > 0) {
+          selectedPath = res.files[0].path;
+          document.getElementById('fileLabel').textContent = 'Terpilih: ' + res.files[0].name;
+          statusEl.textContent = 'Video siap diproses menjadi HDR10 10-bit.';
+        }
+      } catch (err) {
+        statusEl.textContent = 'Batal memilih video: ' + (err?.message || err);
       }
-      return btoa(binary);
     }
 
-    window.startProcess = async function () {
-      const file = document.getElementById('videoInput').files[0];
+    async function startProcess() {
       const statusEl = document.getElementById('status');
       const btn = document.getElementById('processBtn');
-      const saveBtn = document.getElementById('saveBtn');
+      const HdrNative = window.Capacitor?.Plugins?.HdrNative;
 
-      if (!file) {
-        statusEl.textContent = 'Silakan pilih file video terlebih dahulu.';
+      if (!selectedPath) {
+        statusEl.textContent = 'Silakan pilih video terlebih dahulu.';
+        return;
+      }
+      if (!HdrNative) {
+        statusEl.textContent = 'Mesin native HDR10 belum siap.';
         return;
       }
 
       btn.disabled = true;
-      saveBtn.style.display = 'none';
-      outputBytes = null;
+      statusEl.textContent = 'Sedang merender HEVC 10-bit HDR10... (tunggu hingga selesai)';
 
       try {
-        const ff = await ensureFFmpeg(statusEl);
-        const satFactor = (parseFloat(document.getElementById('saturation').value) / 100).toFixed(3);
+        const npl = parseInt(document.getElementById('npl').value, 10);
         const hs = parseFloat(document.getElementById('highlight').value);
-        const lookMode = document.getElementById('lookMode').value;
         const expVal = parseFloat(document.getElementById('exposure').value);
-        const resMode = document.getElementById('resMode').value;
+        const satFactor = (parseFloat(document.getElementById('saturation').value) / 100).toFixed(3);
+        const lookMode = document.getElementById('lookMode').value;
 
         const p3Out = (0.90 + (hs / 100) * 0.09).toFixed(3);
         const midOut = (0.75 + (hs / 100) * 0.06).toFixed(3);
@@ -116,90 +103,35 @@
           : `curves=all='0/0 0.5/0.55 0.75/0.9 0.9/${p3Out} 1/1'`;
 
         const bright = (expVal * 0.12).toFixed(3);
-        const scaleFilter = resMode === '720' ? 'scale=-2:720,' : '';
-        const vf = `${scaleFilter}eq=saturation=${satFactor}:brightness=${bright},${curve},format=yuv420p`;
+        const vf = [
+          `eq=saturation=${satFactor}:brightness=${bright}`,
+          curve,
+          `zscale=t=linear:npl=${npl}`,
+          `format=gbrpf32le`,
+          `zscale=p=bt2020`,
+          `tonemap=tonemap=none`,
+          `zscale=t=smpte2084:m=bt2020nc:r=tv`,
+          `format=yuv420p10le`
+        ].join(',');
 
-        statusEl.textContent = 'Membaca file video...';
-        const inName = 'input_video.mp4';
-        const outName = 'output_video.mp4';
-        await ff.writeFile(inName, await fetchFile(file));
+        const maxCll = Math.min(4000, Math.round(npl * 0.85));
+        const maxFall = Math.min(1000, Math.round(npl * 0.25));
+        const x265Params = `hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${npl * 10000},50):max-cll=${maxCll},${maxFall}`;
 
-        ff.on('progress', ({ progress }) => {
-          const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
-          statusEl.textContent = `Memproses video: ${pct}%...`;
+        const res = await HdrNative.convertToHdr10({
+          inputPath: selectedPath,
+          vf: vf,
+          x265Params: x265Params,
+          crf: '20'
         });
 
-        statusEl.textContent = 'Sedang mengolah video...';
-        await ff.exec([
-          '-i', inName,
-          '-vf', vf,
-          '-c:v', 'libx264',
-          '-preset', 'ultrafast',
-          '-crf', '25',
-          '-c:a', 'copy',
-          outName
-        ]);
-
-        outputBytes = await ff.readFile(outName);
-        outputFilename = `HDR_${Date.now()}.mp4`;
-        saveBtn.style.display = 'block';
-        statusEl.textContent = 'Selesai! Tekan tombol hijau untuk menyimpan ke Galeri.';
+        statusEl.textContent = `Berhasil! Video HDR10 (${res.fileName}) sudah otomatis masuk ke Galeri (Album Movies/HDR10Converter).`;
       } catch (err) {
-        statusEl.textContent = 'Gagal memproses video: ' + (err?.message || err);
+        statusEl.textContent = 'Gagal memproses HDR10: ' + (err?.message || err);
       } finally {
         btn.disabled = false;
       }
-    };
-
-    window.saveVideoToDevice = async function () {
-      const statusEl = document.getElementById('status');
-      const saveBtn = document.getElementById('saveBtn');
-      if (!outputBytes) return;
-
-      saveBtn.disabled = true;
-      statusEl.textContent = 'Menyimpan video ke folder Movies...';
-
-      try {
-        const Filesystem = window.Capacitor?.Plugins?.Filesystem;
-        const Share = window.Capacitor?.Plugins?.Share;
-
-        if (Filesystem) {
-          const base64Data = uint8ToBase64(outputBytes);
-          let savedUri = '';
-
-          try {
-            const res = await Filesystem.writeFile({
-              path: `Movies/HDRConverter/${outputFilename}`,
-              data: base64Data,
-              directory: 'EXTERNAL_STORAGE',
-              recursive: true
-            });
-            savedUri = res.uri;
-            statusEl.textContent = `Tersimpan di Galeri (Folder Movies/HDRConverter/${outputFilename})`;
-          } catch (e) {
-            const res = await Filesystem.writeFile({
-              path: outputFilename,
-              data: base64Data,
-              directory: 'CACHE'
-            });
-            savedUri = res.uri;
-            statusEl.textContent = 'Pilih aplikasi Galeri / File Manager untuk menyimpan video.';
-          }
-
-          if (Share && savedUri) {
-            await Share.share({
-              title: 'Simpan Video HDR',
-              url: savedUri,
-              dialogTitle: 'Simpan ke Galeri atau Bagikan'
-            });
-          }
-        }
-      } catch (err) {
-        statusEl.textContent = 'Info penyimpanan: ' + (err?.message || err);
-      } finally {
-        saveBtn.disabled = false;
-      }
-    };
+    }
   </script>
 </body>
 </html>
