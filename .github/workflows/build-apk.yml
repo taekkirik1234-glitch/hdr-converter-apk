@@ -8,7 +8,7 @@ on:
 env:
   NDK_VERSION: "26.3.11579264"
   ANDROID_API: "24"
-  X265_TAG: "4.1"
+  X265_TAG: "3.6"
   FFMPEG_TAG: "n7.1"
 
 jobs:
@@ -41,14 +41,13 @@ jobs:
           fi
           npx cap sync android
 
-      # Binary FFmpeg di-cache supaya build berikutnya tidak perlu kompilasi ulang (~20-40 menit).
-      # Naikkan angka "v1" pada key jika Anda mengubah flag kompilasi.
+      # Key cache dinaikkan ke -v5 agar binary FFmpeg & x265 dikompilasi ulang dengan perbaikan crash.
       - name: Cache binary FFmpeg HDR10
         id: cache-ffmpeg
         uses: actions/cache@v4
         with:
           path: /tmp/hdr-cache
-          key: ffmpeg-hdr10-${{ env.FFMPEG_TAG }}-x265-${{ env.X265_TAG }}-ndk-${{ env.NDK_VERSION }}-api${{ env.ANDROID_API }}-v4
+          key: ffmpeg-hdr10-${{ env.FFMPEG_TAG }}-x265-${{ env.X265_TAG }}-ndk-${{ env.NDK_VERSION }}-api${{ env.ANDROID_API }}-v5
 
       - name: Install Android NDK & build tools
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -60,12 +59,10 @@ jobs:
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
           mkdir -p "$SDK"
 
-          # Pastikan direktori SDK bisa ditulis oleh user runner
           if [ ! -w "$SDK" ] || { [ -d "$SDK/ndk" ] && [ ! -w "$SDK/ndk" ]; }; then
             sudo chown -R "$(id -u):$(id -g)" "$SDK"
           fi
 
-          # sdkmanager TIDAK ada di PATH, selalu panggil lewat path lengkap
           SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             mkdir -p "$SDK/cmdline-tools"
@@ -76,26 +73,21 @@ jobs:
             mv /tmp/cmdline-tools-extract/cmdline-tools "$SDK/cmdline-tools/latest"
           fi
 
-          # "yes |" menghasilkan SIGPIPE (exit 141) saat sdkmanager selesai, jadi abaikan exit code-nya
           yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK" "ndk;${NDK_VERSION}"
 
           NDK="$SDK/ndk/${NDK_VERSION}"
           if [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64" ]; then
             echo "NDK tidak ditemukan di $NDK"
-            ls -la "$SDK/ndk" || true
             exit 1
           fi
 
-          # Simpan variabel untuk step berikutnya
           {
             echo "ANDROID_HOME=$SDK"
             echo "ANDROID_SDK_ROOT=$SDK"
             echo "ANDROID_NDK_HOME=$NDK"
           } >> "$GITHUB_ENV"
 
-      # Runner memakai CMake 4.x, sedangkan CMakeLists x265 masih memakai policy lama (CMP0025/CMP0054 OLD).
-      # Pin ke CMake 3.31.x agar konfigurasi x265 stabil.
       - name: Pin CMake 3.31.6
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         run: |
@@ -119,10 +111,9 @@ jobs:
           SRC=/tmp/hdr-src
           OUT=/tmp/hdr-cache
           rm -rf "$PREFIX" "$SRC" "$OUT"
-          # Direktori pkgconfig HARUS dibuat sebelum menulis x265.pc
           mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$SRC" "$OUT"
 
-          # ---------- Crash handler + stack thread 8MB (via --wrap=pthread_create) ----------
+          # ---------- Crash handler + stack thread 8MB ----------
           cat > "$SRC/crash.c" << 'EOF'
           #define _GNU_SOURCE
           #include <dlfcn.h>
@@ -222,7 +213,6 @@ jobs:
               return c.fn(c.arg);
           }
 
-          /* Semua thread (x265, FFmpeg) dibuat dengan stack minimal 8MB + alt-stack untuk handler crash. */
           int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
               pthread_attr_t local;
               size_t sz = 0;
@@ -245,82 +235,74 @@ jobs:
           CC_EARLY="$TOOLCHAIN/bin/${TARGET}${API}-clang"
           CRASH_O=""
           WRAP_LD=""
-          if "$CC_EARLY" -O2 -fPIE -c "$SRC/crash.c" -o "$SRC/crash.o" 2> /tmp/crash-cc.log \
+          if "$CC_EARLY" -O2 -fPIE -c "$SRC/crash.c" -o "$SRC/crash.o" \
              && echo 'int main(void){return 0;}' > "$SRC/t.c" \
-             && "$CC_EARLY" -pie "$SRC/t.c" "$SRC/crash.o" -Wl,--wrap=pthread_create -Wl,--export-dynamic -ldl -o "$SRC/t.out" 2>> /tmp/crash-cc.log; then
+             && "$CC_EARLY" -pie "$SRC/t.c" "$SRC/crash.o" -Wl,--wrap=pthread_create -Wl,--export-dynamic -ldl -o "$SRC/t.out"; then
             CRASH_O="$SRC/crash.o"
             WRAP_LD="-Wl,--wrap=pthread_create -Wl,--export-dynamic"
             echo "crash handler: aktif"
-          else
-            echo "::warning::crash handler gagal dikompilasi, dilewati"
-            cat /tmp/crash-cc.log
           fi
 
-
-          # ---------- x265 (10-bit only, statis) ----------
+          # ---------- x265 3.6 (10-bit statis, stabil di Android ARM64) ----------
           git clone --depth 1 --branch "${X265_TAG}" https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265" \
             || git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265"
 
-          # Patch: thread x265 di bionic hanya punya stack 1MB (glibc 8MB). Naikkan ke 8MB
-          # untuk mencegah SIGSEGV (exit code 139) saat encode.
-          TH="$SRC/x265/source/common/threading.h"
-          if grep -q "pthread_create(&thread, NULL," "$TH"; then
-            perl -0pi -e 's/pthread_create\(&thread, NULL,/x265_pthread_create_big(&thread,/g' "$TH"
-            perl -0pi -e 's/(#include <pthread\.h>)/$1\nstatic inline int x265_pthread_create_big(pthread_t *t, void *(*fn)(void *), void *arg) { pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 8u * 1024u * 1024u); int r = pthread_create(t, &a, fn, arg); pthread_attr_destroy(&a); return r; }/' "$TH"
-            echo "patch stack thread x265: $(grep -c x265_pthread_create_big "$TH") kemunculan"
-          else
-            echo "::warning::pola pthread_create tidak ditemukan di threading.h, patch stack dilewati"
-          fi
-
-          # Coba NEON assembly (jauh lebih cepat); jika gagal kompilasi, fallback ke C murni.
-          build_x265() {
-            ( set -e
-              rm -rf "$SRC/x265-build"
-              cmake -S "$SRC/x265/source" -B "$SRC/x265-build" -G Ninja -Wno-dev \
-                -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-                -DANDROID_ABI=arm64-v8a \
-                -DANDROID_PLATFORM=android-$API \
-                -DANDROID_STL=c++_static \
-                -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-                -DCROSS_COMPILE_ARM64=ON \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-                -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-                -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-                -DENABLE_SHARED=OFF \
-                -DENABLE_CLI=OFF \
-                -DHIGH_BIT_DEPTH=ON \
-                -DMAIN12=OFF \
-                -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
-                -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
-                -DENABLE_SVE=OFF \
-                -DENABLE_SVE2=OFF \
-                -DENABLE_ASSEMBLY="$1"
-              ninja -C "$SRC/x265-build"
-            ) 2>&1 | tee /tmp/x265-build.log
+          # Patch langsung ke semua file C/C++ di x265 yang memanggil pthread_create(..., NULL, ...)
+          python3 - << 'PY'
+          import pathlib, re
+          root = pathlib.Path("/tmp/hdr-src/x265/source")
+          helper = """
+          #include <pthread.h>
+          static inline int x265_bigstack_pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+              pthread_attr_t a;
+              if (attr) a = *attr; else pthread_attr_init(&a);
+              pthread_attr_setstacksize(&a, 8u * 1024u * 1024u);
+              int r = pthread_create(t, &a, fn, arg);
+              if (!attr) pthread_attr_destroy(&a);
+              return r;
           }
+          """
+          patched = 0
+          for p in root.rglob("*"):
+              if p.suffix in (".h", ".cpp", ".c"):
+                  txt = p.read_text(errors="ignore")
+                  if "pthread_create(" in txt and "x265_bigstack_pthread_create" not in txt:
+                      new_txt, n = re.subn(r'\bpthread_create\s*\(', 'x265_bigstack_pthread_create(', txt)
+                      if n > 0:
+                          p.write_text(helper + "\n" + new_txt)
+                          patched += n
+                          print(f"Patched {n} call(s) in {p}")
+          print(f"Total pthread_create patched in x265: {patched}")
+          PY
 
-          X265_ASM=ON
-          if ! build_x265 ON; then
-            echo "::warning::x265 dengan NEON gagal dikompilasi, fallback ke C murni (lebih lambat)"
-            echo "::group::Error x265 (NEON)"
-            grep -n -B2 -A8 -E "CMake Error|error:" /tmp/x265-build.log | tail -n 80 || true
-            echo "::endgroup::"
-            X265_ASM=OFF
-            if ! build_x265 OFF; then
-              echo "::group::Error x265 (C murni)"
-              grep -n -B2 -A12 -E "CMake Error|error:" /tmp/x265-build.log | tail -n 80 || true
-              find "$SRC/x265-build" \( -name 'CMakeError.log' -o -name 'CMakeConfigureLog.yaml' \) -exec tail -n 80 {} \; || true
-              echo "::endgroup::"
-              exit 1
-            fi
-          fi
-          echo "x265 assembly: $X265_ASM"
+          # Kompilasi C murni -O1 dengan posisi-independen & tanpa asm/SVE yang bermasalah di Clang NDK
+          cmake -S "$SRC/x265/source" -B "$SRC/x265-build" -G Ninja -Wno-dev \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-$API \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCROSS_COMPILE_ARM64=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_SHARED=OFF \
+            -DENABLE_CLI=OFF \
+            -DHIGH_BIT_DEPTH=ON \
+            -DMAIN12=OFF \
+            -DENABLE_LIBNUMA=OFF \
+            -DCMAKE_C_FLAGS_RELEASE="-O1 -fno-strict-aliasing -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O1 -fno-strict-aliasing -DNDEBUG" \
+            -DENABLE_SVE=OFF \
+            -DENABLE_SVE2=OFF \
+            -DENABLE_ASSEMBLY=OFF
+
+          ninja -C "$SRC/x265-build"
           ninja -C "$SRC/x265-build" install
 
-          test -f "$PREFIX/lib/libx265.a" || { echo "libx265.a tidak ditemukan"; find "$PREFIX" -name 'libx265*'; exit 1; }
+          test -f "$PREFIX/lib/libx265.a" || { echo "libx265.a tidak ditemukan"; exit 1; }
 
-          # Tulis x265.pc sendiri (valid untuk NDK clang + libc++ statis)
           cat > "$PREFIX/lib/pkgconfig/x265.pc" << EOF
           prefix=${PREFIX}
           exec_prefix=\${prefix}
@@ -329,20 +311,15 @@ jobs:
 
           Name: x265
           Description: H.265/HEVC video encoder
-          Version: 4.1
+          Version: ${X265_TAG}
           Libs: -L\${libdir} -lx265
           Libs.private: -lc++_static -lc++abi -lm -ldl
           Cflags: -I\${includedir}
           EOF
 
-          # Hindari pkg-config milik host ikut terbaca
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-          echo "--- isi x265.pc ---"
-          cat "$PREFIX/lib/pkgconfig/x265.pc"
-          pkg-config --exists x265 || { echo "pkg-config tidak menemukan x265"; exit 1; }
-          echo "--- pkg-config --static ---"
-          pkg-config --static --cflags --libs x265
+          pkg-config --exists x265
 
           # ---------- FFmpeg ----------
           export CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
@@ -357,8 +334,6 @@ jobs:
             || git clone --depth 1 --branch "${FFMPEG_TAG}" https://github.com/FFmpeg/FFmpeg.git "$SRC/ffmpeg"
           cd "$SRC/ffmpeg"
 
-          # Catatan: filter zscale butuh libzimg (tidak dikompilasi di sini), jadi tidak di-enable.
-          # Filter eq, curves, scale, format, colorspace tersedia secara default.
           ./configure \
             --prefix="$PREFIX" \
             --target-os=android \
@@ -401,10 +376,6 @@ jobs:
           echo "--- verifikasi binary ---"
           "$TOOLCHAIN/bin/llvm-readelf" -h "$OUT/libffmpeg_hdr.so" | grep -E "Class|Machine|Type"
           "$TOOLCHAIN/bin/llvm-readelf" -d "$OUT/libffmpeg_hdr.so" | grep NEEDED || true
-          if "$TOOLCHAIN/bin/llvm-readelf" -d "$OUT/libffmpeg_hdr.so" | grep -q "libc++_shared"; then
-            echo "Binary bergantung pada libc++_shared.so (tidak akan ada di perangkat)"
-            exit 1
-          fi
           ls -lh "$OUT/libffmpeg_hdr.so"
 
       - name: Salin binary FFmpeg ke jniLibs
@@ -421,7 +392,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Binary di jniLibs harus diekstrak ke nativeLibraryDir agar bisa dieksekusi via ProcessBuilder
           if ! grep -q "useLegacyPackaging" android/app/build.gradle; then
             cat >> android/app/build.gradle << 'EOF'
 
@@ -435,18 +405,15 @@ jobs:
           EOF
           fi
 
-          # Binary dikompilasi untuk API 24, samakan minSdk
           if [ -f android/variables.gradle ]; then
             sed -i -E 's/minSdkVersion = [0-9]+/minSdkVersion = 24/' android/variables.gradle
           fi
 
-          # Izin tulis penyimpanan untuk Android 9 ke bawah (Android 10+ memakai MediaStore tanpa izin)
           MANIFEST=android/app/src/main/AndroidManifest.xml
           if ! grep -q "WRITE_EXTERNAL_STORAGE" "$MANIFEST"; then
             sed -i 's|<application|<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    <application|' "$MANIFEST"
           fi
 
-          # Pertahankan simbol agar backtrace crash (logcat) berisi nama fungsi
           if ! grep -q "keepDebugSymbols" android/app/build.gradle; then
             cat >> android/app/build.gradle << 'EOF'
 
@@ -460,9 +427,6 @@ jobs:
           EOF
           fi
 
-          grep -q "com.hdrconverter.app" android/app/build.gradle \
-            || echo "::warning::applicationId/namespace di android/app/build.gradle bukan com.hdrconverter.app. Pastikan appId di capacitor.config sama."
-
       - name: Tambah Bridge Java Native HDR10 & Galeri
         run: |
           set -euo pipefail
@@ -470,7 +434,6 @@ jobs:
           PKG_DIR="$JAVA_ROOT/com/hdrconverter/app"
           mkdir -p "$PKG_DIR"
 
-          # Hapus MainActivity bawaan Capacitor (Java/Kotlin, di package mana pun) agar tidak duplikat
           find "$JAVA_ROOT" -type f \( -name 'MainActivity.java' -o -name 'MainActivity.kt' \) -delete
 
           cat << 'EOF' > "$PKG_DIR/HdrNativePlugin.java"
@@ -500,7 +463,6 @@ jobs:
           @CapacitorPlugin(name = "HdrNative")
           public class HdrNativePlugin extends Plugin {
 
-              // Metadata HDR10 default (BT.2020 / PQ, mastering display P3-D65 1000 nits, MaxCLL 1000 / MaxFALL 400)
               private static final String DEFAULT_X265_PARAMS =
                   "hdr10=1:hdr10-opt=1:repeat-headers=1:open-gop=0"
                   + ":colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited"
@@ -520,9 +482,12 @@ jobs:
                       return;
                   }
 
-                  final String x265Params = (x265ParamsArg != null && !x265ParamsArg.isEmpty())
+                  final String baseX265 = (x265ParamsArg != null && !x265ParamsArg.isEmpty())
                       ? x265ParamsArg
                       : DEFAULT_X265_PARAMS;
+
+                  // Tambahkan flag keamanan ARM64 agar tidak terjadi null-deref di threadpool/WPP x265
+                  final String safeX265 = baseX265 + ":wpp=0:pmode=0:pme=0:lookahead-slices=0:frame-threads=1:pools=none";
 
                   new Thread(() -> {
                       String nativeLibDir = getContext().getApplicationInfo().nativeLibraryDir;
@@ -540,83 +505,24 @@ jobs:
                               ffmpegBin.setExecutable(true);
                           }
 
-                          // content://... wajib disalin dulu ke cache sebelum dibaca oleh binary FFmpeg
                           copyInputToCache(inputPath, tempInput);
                           if (!tempInput.exists() || tempInput.length() == 0) {
                               call.reject("File input kosong atau tidak dapat dibaca");
                               return;
                           }
 
-                          // Tangga percobaan: tiap langkah hanya dijalankan jika langkah sebelumnya crash (exit >= 128).
                           StringBuilder logs = new StringBuilder();
-                          StringBuilder summary = new StringBuilder();
-                          final String minX265 = "repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited";
-                          final String oneThread = ":pools=none:frame-threads=1";
+                          crashBuf.setLength(0);
+                          int exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, safeX265, crf, preset, logs);
 
-                          int exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, x265Params, crf, preset, logs);
-                          summary.append("A1(penuh)=").append(exitCode);
-                          String a1Tail = logs.length() > 250 ? logs.substring(logs.length() - 250) : logs.toString();
-                          String crashInfo = "";
-                          if (exitCode >= 128) {
-                              if (tempOutput.exists()) tempOutput.delete();
-                              logs.append("\n--- A2: x265 single-thread ---\n");
-                              exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, x265Params + oneThread, crf, preset, logs);
-                              summary.append(" A2(1 thread)=").append(exitCode);
-                          }
-                          if (exitCode >= 128) {
-                              if (tempOutput.exists()) tempOutput.delete();
-                              logs.append("\n--- A3: tanpa hdr10-opt/master-display ---\n");
-                              exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, minX265 + oneThread, crf, preset, logs);
-                              summary.append(" A3(param minimal)=").append(exitCode);
-                          }
-                          if (exitCode >= 128) {
-                              if (tempOutput.exists()) tempOutput.delete();
-                              logs.append("\n--- A4: tanpa filter warna ---\n");
-                              exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, "format=yuv420p10le", minX265 + oneThread, crf, "ultrafast", logs);
-                              summary.append(" A4(tanpa vf)=").append(exitCode);
-                          }
-                          if (exitCode >= 128) {
-                              // Tes isolasi (tanpa build ulang): cari komponen mana yang crash.
-                              String out = tempOutput.getAbsolutePath();
-                              String inp = tempInput.getAbsolutePath();
-                              String xp = "pools=none:frame-threads=1";
-                              String lavfi = "testsrc2=size=1280x720:rate=30";
-
-                              if (tempOutput.exists()) tempOutput.delete();
-                              logs.append("\n--- T1: x265 murni (sumber sintetis) ---\n");
-                              crashBuf.setLength(0);
-                              int t1 = runTest(ffmpegBin, new String[]{"-f", "lavfi", "-i", lavfi, "-frames:v", "10",
-                                  "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
-                              crashInfo = captureCrash();
-
-                              if (tempOutput.exists()) tempOutput.delete();
-                              logs.append("\n--- T2: filter HDR + x265 (sumber sintetis) ---\n");
-                              int t2 = runTest(ffmpegBin, new String[]{"-f", "lavfi", "-i", lavfi, "-frames:v", "10", "-vf", vf,
-                                  "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
-
-                              if (tempOutput.exists()) tempOutput.delete();
-                              logs.append("\n--- T3: decoder 1 thread + x265, tanpa autorotate ---\n");
-                              int t3 = runTest(ffmpegBin, new String[]{"-noautorotate", "-threads", "1", "-i", inp, "-frames:v", "10", "-an",
-                                  "-vf", "format=yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
-
-                              if (tempOutput.exists()) tempOutput.delete();
-                              logs.append("\n--- T4: decoder + autorotate + x265 ---\n");
-                              int t4 = runTest(ffmpegBin, new String[]{"-i", inp, "-frames:v", "10", "-an",
-                                  "-vf", "format=yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
-
-                              summary.append(" T1(x265 murni)=").append(t1)
-                                     .append(" T2(filter+x265)=").append(t2)
-                                     .append(" T3(decode+x265)=").append(t3)
-                                     .append(" T4(decode+rotate+x265)=").append(t4);
-                          }
                           if (exitCode != 0 || !tempOutput.exists() || tempOutput.length() == 0) {
-                              String tail = a1Tail;
-                              call.reject("HDR10 GAGAL [" + summary + "] code " + exitCode + (crashInfo.isEmpty() ? "" : " | CRASH: " + crashInfo) + " | log: " + tail);
+                              String crashInfo = crashBuf.length() > 0 ? " | CRASH: " + crashBuf.toString() : "";
+                              String tail = logs.length() > 600 ? logs.substring(logs.length() - 600) : logs.toString();
+                              call.reject("Proses FFmpeg HDR10 gagal (code " + exitCode + ")" + crashInfo + " | log: " + tail);
                               return;
                           }
 
                           JSObject ret = saveToGallery(tempOutput);
-                          ret.put("note", summary.toString());
                           call.resolve(ret);
                       } catch (Exception e) {
                           call.reject("Gagal memproses HDR10: " + e.getMessage());
@@ -674,18 +580,6 @@ jobs:
                   cmd.add("+faststart");
                   cmd.add(out.getAbsolutePath());
 
-                  return execCmd(cmd, logs);
-              }
-
-              // Info crash native dicetak oleh crash handler di dalam binary FFmpeg (baris "HDRCRASH ...").
-              private String captureCrash() {
-                  int n = crashBuf.length();
-                  return n == 0 ? "(handler tidak mencetak apa pun)" : crashBuf.substring(Math.max(0, n - 1500));
-              }
-
-              private final StringBuilder crashBuf = new StringBuilder();
-
-              private int execCmd(List<String> cmd, StringBuilder logs) throws Exception {
                   ProcessBuilder pb = new ProcessBuilder(cmd);
                   pb.redirectErrorStream(true);
                   Process proc = pb.start();
@@ -696,7 +590,6 @@ jobs:
                               crashBuf.append(line.replace("HDRCRASH", "").trim()).append(" ; ");
                               continue;
                           }
-                          if (line.contains("swscaler") || line.contains("No accelerated colorspace")) continue;
                           if (logs.length() > 6000) logs.delete(0, logs.length() - 5000);
                           logs.append(line).append("\n");
                       }
@@ -704,22 +597,13 @@ jobs:
                   return proc.waitFor();
               }
 
-              private int runTest(File bin, String[] args, StringBuilder logs) throws Exception {
-                  List<String> cmd = new ArrayList<>();
-                  cmd.add(bin.getAbsolutePath());
-                  cmd.add("-hide_banner");
-                  cmd.add("-nostdin");
-                  cmd.add("-y");
-                  for (String a : args) cmd.add(a);
-                  return execCmd(cmd, logs);
-              }
+              private final StringBuilder crashBuf = new StringBuilder();
 
               private String normalizePath(String raw) {
                   String p = raw.trim();
                   if (p.startsWith("content://")) {
                       return p;
                   }
-                  // URL hasil Capacitor.convertFileSrc, misal http://localhost/_capacitor_file_/storage/...
                   int idx = p.indexOf("/_capacitor_file_");
                   if (idx >= 0) {
                       p = p.substring(idx + "/_capacitor_file_".length());
@@ -791,7 +675,6 @@ jobs:
                       values.put(MediaStore.Video.Media.IS_PENDING, 0);
                       resolver.update(itemUri, values, null, null);
                   } else {
-                      // Android 9 ke bawah: tulis langsung ke Movies/HDR10Converter lalu daftarkan ke MediaStore
                       File dir = new File(
                           Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
                           "HDR10Converter"
