@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/hdr-cache
-          key: ffmpeg-hdr10-${{ env.FFMPEG_TAG }}-x265-${{ env.X265_TAG }}-ndk-${{ env.NDK_VERSION }}-api${{ env.ANDROID_API }}-v3
+          key: ffmpeg-hdr10-${{ env.FFMPEG_TAG }}-x265-${{ env.X265_TAG }}-ndk-${{ env.NDK_VERSION }}-api${{ env.ANDROID_API }}-v4
 
       - name: Install Android NDK & build tools
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -121,6 +121,141 @@ jobs:
           rm -rf "$PREFIX" "$SRC" "$OUT"
           # Direktori pkgconfig HARUS dibuat sebelum menulis x265.pc
           mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$SRC" "$OUT"
+
+          # ---------- Crash handler + stack thread 8MB (via --wrap=pthread_create) ----------
+          cat > "$SRC/crash.c" << 'EOF'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <errno.h>
+          #include <pthread.h>
+          #include <signal.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/prctl.h>
+          #include <ucontext.h>
+          #include <unistd.h>
+
+          extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+
+          #define ALT_SZ (64 * 1024)
+          #define BIG_STACK (8u * 1024u * 1024u)
+
+          static void setup_altstack(void) {
+              stack_t ss;
+              ss.ss_sp = malloc(ALT_SZ);
+              ss.ss_size = ALT_SZ;
+              ss.ss_flags = 0;
+              if (ss.ss_sp) sigaltstack(&ss, NULL);
+          }
+
+          static void say(const char *s) { if (write(2, s, strlen(s)) < 0) { } }
+
+          static void describe(int idx, uintptr_t pc) {
+              char buf[256];
+              Dl_info di;
+              if (pc && dladdr((void *)pc, &di) && di.dli_fname) {
+                  const char *base = strrchr(di.dli_fname, '/');
+                  snprintf(buf, sizeof buf, "HDRCRASH #%02d pc %lx %s %s\n", idx,
+                           (unsigned long)(pc - (uintptr_t)di.dli_fbase),
+                           base ? base + 1 : di.dli_fname,
+                           di.dli_sname ? di.dli_sname : "?");
+              } else {
+                  snprintf(buf, sizeof buf, "HDRCRASH #%02d pc %lx ?\n", idx, (unsigned long)pc);
+              }
+              say(buf);
+          }
+
+          static void on_crash(int sig, siginfo_t *si, void *ctx) {
+              ucontext_t *uc = (ucontext_t *)ctx;
+              char name[32] = {0}, buf[320];
+              uintptr_t pc = 0, sp = 0, lr = 0, fp = 0;
+          #if defined(__aarch64__)
+              pc = uc->uc_mcontext.pc;
+              sp = uc->uc_mcontext.sp;
+              lr = uc->uc_mcontext.regs[30];
+              fp = uc->uc_mcontext.regs[29];
+          #else
+              (void)uc;
+          #endif
+              prctl(PR_GET_NAME, name, 0, 0, 0);
+              snprintf(buf, sizeof buf, "HDRCRASH sig=%d code=%d addr=%lx thread=%s sp=%lx fp=%lx\n",
+                       sig, si->si_code, (unsigned long)si->si_addr, name,
+                       (unsigned long)sp, (unsigned long)fp);
+              say(buf);
+              describe(0, pc);
+              describe(1, lr);
+              for (int i = 2; i < 14 && fp && (fp & 7) == 0 && fp > sp && fp < sp + (16u << 20); i++) {
+                  uintptr_t *f = (uintptr_t *)fp;
+                  describe(i, f[1]);
+                  if (f[0] <= fp) break;
+                  fp = f[0];
+              }
+              _exit(139);
+          }
+
+          static void install_handlers(void) {
+              struct sigaction sa;
+              memset(&sa, 0, sizeof sa);
+              sa.sa_sigaction = on_crash;
+              sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+              sigemptyset(&sa.sa_mask);
+              sigaction(SIGSEGV, &sa, NULL);
+              sigaction(SIGBUS, &sa, NULL);
+              sigaction(SIGILL, &sa, NULL);
+              sigaction(SIGFPE, &sa, NULL);
+              sigaction(SIGABRT, &sa, NULL);
+          }
+
+          __attribute__((constructor)) static void hdr_crash_init(void) {
+              setup_altstack();
+              install_handlers();
+          }
+
+          struct start_ctx { void *(*fn)(void *); void *arg; };
+
+          static void *trampoline(void *p) {
+              struct start_ctx c = *(struct start_ctx *)p;
+              free(p);
+              setup_altstack();
+              return c.fn(c.arg);
+          }
+
+          /* Semua thread (x265, FFmpeg) dibuat dengan stack minimal 8MB + alt-stack untuk handler crash. */
+          int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+              pthread_attr_t local;
+              size_t sz = 0;
+              int r;
+              struct start_ctx *c;
+              if (attr) local = *attr; else pthread_attr_init(&local);
+              if (pthread_attr_getstacksize(&local, &sz) == 0 && sz < BIG_STACK)
+                  pthread_attr_setstacksize(&local, BIG_STACK);
+              c = (struct start_ctx *)malloc(sizeof *c);
+              if (!c) { if (!attr) pthread_attr_destroy(&local); return EAGAIN; }
+              c->fn = fn;
+              c->arg = arg;
+              r = __real_pthread_create(t, &local, trampoline, c);
+              if (r) free(c);
+              if (!attr) pthread_attr_destroy(&local);
+              return r;
+          }
+          EOF
+
+          CC_EARLY="$TOOLCHAIN/bin/${TARGET}${API}-clang"
+          CRASH_O=""
+          WRAP_LD=""
+          if "$CC_EARLY" -O2 -fPIE -c "$SRC/crash.c" -o "$SRC/crash.o" 2> /tmp/crash-cc.log \
+             && echo 'int main(void){return 0;}' > "$SRC/t.c" \
+             && "$CC_EARLY" -pie "$SRC/t.c" "$SRC/crash.o" -Wl,--wrap=pthread_create -Wl,--export-dynamic -ldl -o "$SRC/t.out" 2>> /tmp/crash-cc.log; then
+            CRASH_O="$SRC/crash.o"
+            WRAP_LD="-Wl,--wrap=pthread_create -Wl,--export-dynamic"
+            echo "crash handler: aktif"
+          else
+            echo "::warning::crash handler gagal dikompilasi, dilewati"
+            cat /tmp/crash-cc.log
+          fi
+
 
           # ---------- x265 (10-bit only, statis) ----------
           git clone --depth 1 --branch "${X265_TAG}" https://bitbucket.org/multicoreware/x265_git.git "$SRC/x265" \
@@ -254,7 +389,7 @@ jobs:
             --disable-programs \
             --enable-ffmpeg \
             --extra-cflags="-I$PREFIX/include -O2 -fPIE" \
-            --extra-ldflags="-L$PREFIX/lib -pie -Wl,-z,max-page-size=16384" \
+            --extra-ldflags="-L$PREFIX/lib -pie -Wl,-z,max-page-size=16384 $WRAP_LD $CRASH_O" \
             --extra-libs="-lc++_static -lc++abi -lm -ldl"
 
           make -j"$(nproc)"
@@ -449,6 +584,7 @@ jobs:
 
                               if (tempOutput.exists()) tempOutput.delete();
                               logs.append("\n--- T1: x265 murni (sumber sintetis) ---\n");
+                              crashBuf.setLength(0);
                               int t1 = runTest(ffmpegBin, new String[]{"-f", "lavfi", "-i", lavfi, "-frames:v", "10",
                                   "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
                               crashInfo = captureCrash();
@@ -541,36 +677,13 @@ jobs:
                   return execCmd(cmd, logs);
               }
 
-              // Ambil info crash native (Fatal signal + backtrace) dari logcat milik app sendiri.
+              // Info crash native dicetak oleh crash handler di dalam binary FFmpeg (baris "HDRCRASH ...").
               private String captureCrash() {
-                  try {
-                      Thread.sleep(800);
-                      Process p = new ProcessBuilder("logcat", "-d", "-t", "800", "-v", "brief")
-                          .redirectErrorStream(true).start();
-                      List<String> hits = new ArrayList<>();
-                      try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                          String line;
-                          while ((line = r.readLine()) != null) {
-                              if (line.contains("Fatal signal") || line.matches(".*#\\d+ pc .*")) {
-                                  String s = line.replaceAll("/data/app/\\S*/", "")
-                                      .replaceAll("\\(BuildId: [0-9a-f]+\\)", "").trim();
-                                  hits.add(s);
-                              }
-                          }
-                      }
-                      p.waitFor();
-                      if (hits.isEmpty()) return "(logcat tidak berisi info crash)";
-                      int from = 0;
-                      for (int i = hits.size() - 1; i >= 0; i--) {
-                          if (hits.get(i).contains("Fatal signal")) { from = i; break; }
-                      }
-                      StringBuilder sb = new StringBuilder();
-                      for (int i = from; i < hits.size() && i < from + 14; i++) sb.append(hits.get(i)).append(" ; ");
-                      return sb.toString();
-                  } catch (Exception e) {
-                      return "logcat gagal: " + e.getMessage();
-                  }
+                  int n = crashBuf.length();
+                  return n == 0 ? "(handler tidak mencetak apa pun)" : crashBuf.substring(Math.max(0, n - 1500));
               }
+
+              private final StringBuilder crashBuf = new StringBuilder();
 
               private int execCmd(List<String> cmd, StringBuilder logs) throws Exception {
                   ProcessBuilder pb = new ProcessBuilder(cmd);
@@ -579,6 +692,10 @@ jobs:
                   try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
                       String line;
                       while ((line = reader.readLine()) != null) {
+                          if (line.contains("HDRCRASH")) {
+                              crashBuf.append(line.replace("HDRCRASH", "").trim()).append(" ; ");
+                              continue;
+                          }
                           if (line.contains("swscaler") || line.contains("No accelerated colorspace")) continue;
                           if (logs.length() > 6000) logs.delete(0, logs.length() - 5000);
                           logs.append(line).append("\n");
