@@ -404,6 +404,7 @@ jobs:
 
                           int exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, x265Params, crf, preset, logs);
                           summary.append("A1(penuh)=").append(exitCode);
+                          String a1Tail = logs.length() > 700 ? logs.substring(logs.length() - 700) : logs.toString();
                           if (exitCode >= 128) {
                               if (tempOutput.exists()) tempOutput.delete();
                               logs.append("\n--- A2: x265 single-thread ---\n");
@@ -423,15 +424,39 @@ jobs:
                               summary.append(" A4(tanpa vf)=").append(exitCode);
                           }
                           if (exitCode >= 128) {
-                              // Diagnostik: apakah decoder / filter yang crash (tanpa encoder)?
-                              logs.append("\n--- D1: decode + filter saja ---\n");
-                              int d1 = runNull(ffmpegBin, tempInput, vf, logs);
-                              logs.append("\n--- D2: decode saja ---\n");
-                              int d2 = runNull(ffmpegBin, tempInput, null, logs);
-                              summary.append(" D1(filter)=").append(d1).append(" D2(decode)=").append(d2);
+                              // Tes isolasi (tanpa build ulang): cari komponen mana yang crash.
+                              String out = tempOutput.getAbsolutePath();
+                              String inp = tempInput.getAbsolutePath();
+                              String xp = "pools=none:frame-threads=1";
+                              String lavfi = "testsrc2=size=1280x720:rate=30";
+
+                              if (tempOutput.exists()) tempOutput.delete();
+                              logs.append("\n--- T1: x265 murni (sumber sintetis) ---\n");
+                              int t1 = runTest(ffmpegBin, new String[]{"-f", "lavfi", "-i", lavfi, "-frames:v", "10",
+                                  "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
+
+                              if (tempOutput.exists()) tempOutput.delete();
+                              logs.append("\n--- T2: filter HDR + x265 (sumber sintetis) ---\n");
+                              int t2 = runTest(ffmpegBin, new String[]{"-f", "lavfi", "-i", lavfi, "-frames:v", "10", "-vf", vf,
+                                  "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
+
+                              if (tempOutput.exists()) tempOutput.delete();
+                              logs.append("\n--- T3: decoder 1 thread + x265, tanpa autorotate ---\n");
+                              int t3 = runTest(ffmpegBin, new String[]{"-noautorotate", "-threads", "1", "-i", inp, "-frames:v", "10", "-an",
+                                  "-vf", "format=yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
+
+                              if (tempOutput.exists()) tempOutput.delete();
+                              logs.append("\n--- T4: decoder + autorotate + x265 ---\n");
+                              int t4 = runTest(ffmpegBin, new String[]{"-i", inp, "-frames:v", "10", "-an",
+                                  "-vf", "format=yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
+
+                              summary.append(" T1(x265 murni)=").append(t1)
+                                     .append(" T2(filter+x265)=").append(t2)
+                                     .append(" T3(decode+x265)=").append(t3)
+                                     .append(" T4(decode+rotate+x265)=").append(t4);
                           }
                           if (exitCode != 0 || !tempOutput.exists() || tempOutput.length() == 0) {
-                              String tail = logs.length() > 1500 ? logs.substring(logs.length() - 1500) : logs.toString();
+                              String tail = a1Tail;
                               call.reject("HDR10 GAGAL [" + summary + "] code " + exitCode + " | log: " + tail);
                               return;
                           }
@@ -513,25 +538,13 @@ jobs:
                   return proc.waitFor();
               }
 
-              // Decode (+ filter) 2 detik pertama tanpa encoder, untuk mencari sumber crash.
-              private int runNull(File bin, File in, String vf, StringBuilder logs) throws Exception {
+              private int runTest(File bin, String[] args, StringBuilder logs) throws Exception {
                   List<String> cmd = new ArrayList<>();
                   cmd.add(bin.getAbsolutePath());
                   cmd.add("-hide_banner");
                   cmd.add("-nostdin");
                   cmd.add("-y");
-                  cmd.add("-i");
-                  cmd.add(in.getAbsolutePath());
-                  cmd.add("-t");
-                  cmd.add("2");
-                  cmd.add("-an");
-                  if (vf != null && !vf.isEmpty()) {
-                      cmd.add("-vf");
-                      cmd.add(vf);
-                  }
-                  cmd.add("-f");
-                  cmd.add("null");
-                  cmd.add("-");
+                  for (String a : args) cmd.add(a);
                   return execCmd(cmd, logs);
               }
 
