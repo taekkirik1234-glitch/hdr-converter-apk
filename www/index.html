@@ -184,7 +184,8 @@
           preset: document.getElementById('preset').value
         });
 
-        statusEl.textContent = `Selesai! Video HDR10 (${res.fileName}) sudah tersimpan ke Galeri (Movies/HDR10Converter).`;
+        const note = (res.note && res.note !== 'A1(penuh)=0') ? ' [' + res.note + ']' : '';
+        statusEl.textContent = `Selesai! Video HDR10 (${res.fileName}) sudah tersimpan ke Galeri (Movies/HDR10Converter).` + note;
       } catch (err) {
         statusEl.textContent = 'Gagal memproses HDR10: ' + (err?.message || err);
       } finally {
