@@ -396,22 +396,48 @@ jobs:
                               return;
                           }
 
-                          // Percobaan 1: normal. Jika FFmpeg crash (SIGSEGV / exit >= 128), ulangi dengan x265 single-thread.
+                          // Tangga percobaan: tiap langkah hanya dijalankan jika langkah sebelumnya crash (exit >= 128).
                           StringBuilder logs = new StringBuilder();
+                          StringBuilder summary = new StringBuilder();
+                          final String minX265 = "repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited";
+                          final String oneThread = ":pools=none:frame-threads=1";
+
                           int exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, x265Params, crf, preset, logs);
+                          summary.append("A1(penuh)=").append(exitCode);
                           if (exitCode >= 128) {
-                              logs.append("\n--- Percobaan 2: x265 single-thread ---\n");
                               if (tempOutput.exists()) tempOutput.delete();
-                              exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf,
-                                  x265Params + ":pools=none:frame-threads=1", crf, preset, logs);
+                              logs.append("\n--- A2: x265 single-thread ---\n");
+                              exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, x265Params + oneThread, crf, preset, logs);
+                              summary.append(" A2(1 thread)=").append(exitCode);
+                          }
+                          if (exitCode >= 128) {
+                              if (tempOutput.exists()) tempOutput.delete();
+                              logs.append("\n--- A3: tanpa hdr10-opt/master-display ---\n");
+                              exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, minX265 + oneThread, crf, preset, logs);
+                              summary.append(" A3(param minimal)=").append(exitCode);
+                          }
+                          if (exitCode >= 128) {
+                              if (tempOutput.exists()) tempOutput.delete();
+                              logs.append("\n--- A4: tanpa filter warna ---\n");
+                              exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, "format=yuv420p10le", minX265 + oneThread, crf, "ultrafast", logs);
+                              summary.append(" A4(tanpa vf)=").append(exitCode);
+                          }
+                          if (exitCode >= 128) {
+                              // Diagnostik: apakah decoder / filter yang crash (tanpa encoder)?
+                              logs.append("\n--- D1: decode + filter saja ---\n");
+                              int d1 = runNull(ffmpegBin, tempInput, vf, logs);
+                              logs.append("\n--- D2: decode saja ---\n");
+                              int d2 = runNull(ffmpegBin, tempInput, null, logs);
+                              summary.append(" D1(filter)=").append(d1).append(" D2(decode)=").append(d2);
                           }
                           if (exitCode != 0 || !tempOutput.exists() || tempOutput.length() == 0) {
-                              String hint = exitCode == 139 ? " [FFmpeg crash SIGSEGV]" : "";
-                              call.reject("Proses FFmpeg HDR10 gagal (code " + exitCode + ")" + hint + ": " + logs.toString());
+                              String tail = logs.length() > 1500 ? logs.substring(logs.length() - 1500) : logs.toString();
+                              call.reject("HDR10 GAGAL [" + summary + "] code " + exitCode + " | log: " + tail);
                               return;
                           }
 
                           JSObject ret = saveToGallery(tempOutput);
+                          ret.put("note", summary.toString());
                           call.resolve(ret);
                       } catch (Exception e) {
                           call.reject("Gagal memproses HDR10: " + e.getMessage());
@@ -469,20 +495,44 @@ jobs:
                   cmd.add("+faststart");
                   cmd.add(out.getAbsolutePath());
 
+                  return execCmd(cmd, logs);
+              }
+
+              private int execCmd(List<String> cmd, StringBuilder logs) throws Exception {
                   ProcessBuilder pb = new ProcessBuilder(cmd);
                   pb.redirectErrorStream(true);
                   Process proc = pb.start();
-
                   try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
                       String line;
                       while ((line = reader.readLine()) != null) {
-                          // Buang spam swscaler agar log error tetap terbaca
                           if (line.contains("swscaler") || line.contains("No accelerated colorspace")) continue;
-                          if (logs.length() > 3500) logs.delete(0, logs.length() - 3000);
+                          if (logs.length() > 6000) logs.delete(0, logs.length() - 5000);
                           logs.append(line).append("\n");
                       }
                   }
                   return proc.waitFor();
+              }
+
+              // Decode (+ filter) 2 detik pertama tanpa encoder, untuk mencari sumber crash.
+              private int runNull(File bin, File in, String vf, StringBuilder logs) throws Exception {
+                  List<String> cmd = new ArrayList<>();
+                  cmd.add(bin.getAbsolutePath());
+                  cmd.add("-hide_banner");
+                  cmd.add("-nostdin");
+                  cmd.add("-y");
+                  cmd.add("-i");
+                  cmd.add(in.getAbsolutePath());
+                  cmd.add("-t");
+                  cmd.add("2");
+                  cmd.add("-an");
+                  if (vf != null && !vf.isEmpty()) {
+                      cmd.add("-vf");
+                      cmd.add(vf);
+                  }
+                  cmd.add("-f");
+                  cmd.add("null");
+                  cmd.add("-");
+                  return execCmd(cmd, logs);
               }
 
               private String normalizePath(String raw) {
