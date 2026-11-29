@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/hdr-cache
-          key: ffmpeg-hdr10-${{ env.FFMPEG_TAG }}-x265-${{ env.X265_TAG }}-ndk-${{ env.NDK_VERSION }}-api${{ env.ANDROID_API }}-v2
+          key: ffmpeg-hdr10-${{ env.FFMPEG_TAG }}-x265-${{ env.X265_TAG }}-ndk-${{ env.NDK_VERSION }}-api${{ env.ANDROID_API }}-v3
 
       - name: Install Android NDK & build tools
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -156,6 +156,8 @@ jobs:
                 -DENABLE_CLI=OFF \
                 -DHIGH_BIT_DEPTH=ON \
                 -DMAIN12=OFF \
+                -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
+                -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
                 -DENABLE_SVE=OFF \
                 -DENABLE_SVE2=OFF \
                 -DENABLE_ASSEMBLY="$1"
@@ -258,7 +260,7 @@ jobs:
           make -j"$(nproc)"
 
           cp "$SRC/ffmpeg/ffmpeg" "$OUT/libffmpeg_hdr.so"
-          "$STRIP" "$OUT/libffmpeg_hdr.so"
+          "$STRIP" --strip-debug "$OUT/libffmpeg_hdr.so"
           chmod 755 "$OUT/libffmpeg_hdr.so"
 
           echo "--- verifikasi binary ---"
@@ -307,6 +309,20 @@ jobs:
           MANIFEST=android/app/src/main/AndroidManifest.xml
           if ! grep -q "WRITE_EXTERNAL_STORAGE" "$MANIFEST"; then
             sed -i 's|<application|<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    <application|' "$MANIFEST"
+          fi
+
+          # Pertahankan simbol agar backtrace crash (logcat) berisi nama fungsi
+          if ! grep -q "keepDebugSymbols" android/app/build.gradle; then
+            cat >> android/app/build.gradle << 'EOF'
+
+          android {
+              packaging {
+                  jniLibs {
+                      keepDebugSymbols.add("**/libffmpeg_hdr.so")
+                  }
+              }
+          }
+          EOF
           fi
 
           grep -q "com.hdrconverter.app" android/app/build.gradle \
@@ -404,7 +420,8 @@ jobs:
 
                           int exitCode = runFfmpeg(ffmpegBin, tempInput, tempOutput, vf, x265Params, crf, preset, logs);
                           summary.append("A1(penuh)=").append(exitCode);
-                          String a1Tail = logs.length() > 700 ? logs.substring(logs.length() - 700) : logs.toString();
+                          String a1Tail = logs.length() > 250 ? logs.substring(logs.length() - 250) : logs.toString();
+                          String crashInfo = "";
                           if (exitCode >= 128) {
                               if (tempOutput.exists()) tempOutput.delete();
                               logs.append("\n--- A2: x265 single-thread ---\n");
@@ -434,6 +451,7 @@ jobs:
                               logs.append("\n--- T1: x265 murni (sumber sintetis) ---\n");
                               int t1 = runTest(ffmpegBin, new String[]{"-f", "lavfi", "-i", lavfi, "-frames:v", "10",
                                   "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", xp, "-f", "mp4", out}, logs);
+                              crashInfo = captureCrash();
 
                               if (tempOutput.exists()) tempOutput.delete();
                               logs.append("\n--- T2: filter HDR + x265 (sumber sintetis) ---\n");
@@ -457,7 +475,7 @@ jobs:
                           }
                           if (exitCode != 0 || !tempOutput.exists() || tempOutput.length() == 0) {
                               String tail = a1Tail;
-                              call.reject("HDR10 GAGAL [" + summary + "] code " + exitCode + " | log: " + tail);
+                              call.reject("HDR10 GAGAL [" + summary + "] code " + exitCode + (crashInfo.isEmpty() ? "" : " | CRASH: " + crashInfo) + " | log: " + tail);
                               return;
                           }
 
@@ -521,6 +539,37 @@ jobs:
                   cmd.add(out.getAbsolutePath());
 
                   return execCmd(cmd, logs);
+              }
+
+              // Ambil info crash native (Fatal signal + backtrace) dari logcat milik app sendiri.
+              private String captureCrash() {
+                  try {
+                      Thread.sleep(800);
+                      Process p = new ProcessBuilder("logcat", "-d", "-t", "800", "-v", "brief")
+                          .redirectErrorStream(true).start();
+                      List<String> hits = new ArrayList<>();
+                      try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                          String line;
+                          while ((line = r.readLine()) != null) {
+                              if (line.contains("Fatal signal") || line.matches(".*#\\d+ pc .*")) {
+                                  String s = line.replaceAll("/data/app/\\S*/", "")
+                                      .replaceAll("\\(BuildId: [0-9a-f]+\\)", "").trim();
+                                  hits.add(s);
+                              }
+                          }
+                      }
+                      p.waitFor();
+                      if (hits.isEmpty()) return "(logcat tidak berisi info crash)";
+                      int from = 0;
+                      for (int i = hits.size() - 1; i >= 0; i--) {
+                          if (hits.get(i).contains("Fatal signal")) { from = i; break; }
+                      }
+                      StringBuilder sb = new StringBuilder();
+                      for (int i = from; i < hits.size() && i < from + 14; i++) sb.append(hits.get(i)).append(" ; ");
+                      return sb.toString();
+                  } catch (Exception e) {
+                      return "logcat gagal: " + e.getMessage();
+                  }
               }
 
               private int execCmd(List<String> cmd, StringBuilder logs) throws Exception {
