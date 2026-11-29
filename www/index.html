@@ -34,7 +34,7 @@
       <option value="natural">Natural (Kurva Landai)</option>
     </select>
 
-    <label>Kekuatan Silau / NPL <span class="val" id="nplVal">3000</span></label>
+    <label>Kekuatan Silau / NPL (nits) <span class="val" id="nplVal">3000</span></label>
     <input type="range" id="npl" min="1000" max="4000" step="200" value="3000" oninput="nplVal.textContent=this.value" />
 
     <label>Highlight Boost <span class="val" id="hlVal">50</span></label>
@@ -42,6 +42,13 @@
 
     <label>Exposure (Stops) <span class="val" id="expVal">0.0</span></label>
     <input type="range" id="exposure" min="-2" max="2" step="0.1" value="0" oninput="expVal.textContent=parseFloat(this.value).toFixed(1)" />
+
+    <label>Kecepatan Encode</label>
+    <select id="preset">
+      <option value="superfast">Seimbang (superfast)</option>
+      <option value="ultrafast">Tercepat (ultrafast)</option>
+      <option value="veryfast">Kualitas lebih baik (veryfast)</option>
+    </select>
 
     <label>Saturasi (%) <span class="val" id="satVal">100%</span></label>
     <input type="range" id="saturation" min="50" max="180" value="100" oninput="satVal.textContent=this.value+'%'" />
@@ -72,6 +79,69 @@
       }
     }
 
+    // ---------------------------------------------------------------
+    // Rantai filter SDR -> HDR10 (PQ) hanya dengan filter bawaan FFmpeg:
+    //  1) scale        : YUV BT.709 -> RGB planar 16-bit (gbrp16le)
+    //  2) colorchannelmixer : saturasi + gamut BT.709 -> BT.2020 (satu matriks 3x3)
+    //  3) lutrgb       : gamma SDR -> cahaya linear (nits) + exposure + highlight
+    //                    boost -> kurva PQ (SMPTE ST 2084), tabel 16-bit presisi penuh
+    //  4) scale        : RGB -> YUV matriks BT.2020nc, range TV
+    //  5) format       : yuv420p10le
+    // Catatan: filter colorspace TIDAK dipakai karena tidak punya trc=smpte2084.
+    // ---------------------------------------------------------------
+    function mul3(a, b) {
+      return a.map(row => [0, 1, 2].map(j => row[0] * b[0][j] + row[1] * b[1][j] + row[2] * b[2][j]));
+    }
+
+    function buildVideoFilter({ npl, hs, exposure, saturation, lookMode }) {
+      const SDR_GAMMA = 2.2;          // gamma tampilan SDR (HP)
+      const REF_WHITE = 203;          // nits putih referensi HDR (BT.2408)
+      const hl = hs / 100;
+
+      // Putih SDR (nits) mengikuti exposure; highlight boost memperluas ke arah NPL
+      const W = Math.min(REF_WHITE * Math.pow(2, exposure), npl * 0.9);
+      const look = lookMode === 'natural'
+        ? { knee: 0.65, power: 2.5, scale: 0.6 }
+        : { knee: 0.40, power: 2.0, scale: 1.0 };
+      const A = hl * look.scale * (npl - W);
+
+      // Matriks gabungan: saturasi (bobot luma BT.709) lalu primaries BT.709 -> BT.2020
+      const s = saturation, wr = 0.2126, wg = 0.7152, wb = 0.0722;
+      const sat = [
+        [s + (1 - s) * wr, (1 - s) * wg, (1 - s) * wb],
+        [(1 - s) * wr, s + (1 - s) * wg, (1 - s) * wb],
+        [(1 - s) * wr, (1 - s) * wg, s + (1 - s) * wb]
+      ];
+      const to2020 = [
+        [0.627404, 0.329283, 0.043313],
+        [0.069097, 0.919540, 0.011362],
+        [0.016391, 0.088013, 0.895595]
+      ];
+      const m = mul3(to2020, sat).map(r => r.map(v => v.toFixed(5)));
+      const mixer = `colorchannelmixer=rr=${m[0][0]}:rg=${m[0][1]}:rb=${m[0][2]}`
+                  + `:gr=${m[1][0]}:gg=${m[1][1]}:gb=${m[1][2]}`
+                  + `:br=${m[2][0]}:bg=${m[2][1]}:bb=${m[2][2]}`;
+
+      // Ekspresi LUT 16-bit: val = kode gamma (0..65535) -> kode PQ (0..65535)
+      const expr = [
+        `st(0,pow(clip(val/maxval,0,1),${SDR_GAMMA}))`,                                  // cahaya linear 0..1
+        `st(1,max(0,ld(0)-${look.knee})/${(1 - look.knee).toFixed(4)})`,                  // porsi highlight
+        `st(2,min(${W.toFixed(3)}*ld(0)+${A.toFixed(3)}*pow(ld(1),${look.power}),${npl})/10000)`, // nits/10000
+        `st(3,pow(ld(2),0.1593017578125))`,                                               // m1 PQ
+        `maxval*pow((0.8359375+18.8515625*ld(3))/(1+18.6875*ld(3)),78.84375)`             // m2, c1, c2, c3 PQ
+      ].join(';');
+
+      const swsFlags = 'flags=bicubic+accurate_rnd+full_chroma_int';
+      return [
+        `scale=in_color_matrix=bt709:${swsFlags}`,
+        `format=gbrp16le`,
+        mixer,
+        `lutrgb=r='${expr}':g='${expr}':b='${expr}'`,
+        `scale=out_color_matrix=bt2020:out_range=tv:${swsFlags}`,
+        `format=yuv420p10le`
+      ].join(',');
+    }
+
     async function startProcess() {
       const statusEl = document.getElementById('status');
       const btn = document.getElementById('processBtn');
@@ -91,34 +161,27 @@
 
       try {
         const npl = parseInt(document.getElementById('npl').value, 10);
-        const hs = parseFloat(document.getElementById('highlight').value);
-        const expVal = parseFloat(document.getElementById('exposure').value);
-        const satFactor = (parseFloat(document.getElementById('saturation').value) / 100).toFixed(3);
-        const lookMode = document.getElementById('lookMode').value;
+        const vf = buildVideoFilter({
+          npl,
+          hs: parseFloat(document.getElementById('highlight').value),
+          exposure: parseFloat(document.getElementById('exposure').value),
+          saturation: parseFloat(document.getElementById('saturation').value) / 100,
+          lookMode: document.getElementById('lookMode').value
+        });
 
-        const p3Out = (0.90 + (hs / 100) * 0.09).toFixed(3);
-        const midOut = (0.75 + (hs / 100) * 0.06).toFixed(3);
-        const curve = lookMode === 'natural'
-          ? `curves=all='0/0 0.25/0.23 0.5/0.5 0.75/${midOut} 0.9/${(0.90 + (hs / 100) * 0.05).toFixed(3)} 1/1'`
-          : `curves=all='0/0 0.5/0.55 0.75/0.9 0.9/${p3Out} 1/1'`;
-
-        const bright = (expVal * 0.12).toFixed(3);
-        const vf = [
-          `eq=saturation=${satFactor}:brightness=${bright}`,
-          curve,
-          `colorspace=iall=bt709:all=bt2020:trc=bt2020-10:range=tv:fast=1`,
-          `format=yuv420p10le`
-        ].join(',');
-
-        const maxCll = Math.min(4000, Math.round(npl * 0.85));
+        const maxCll = Math.min(npl, Math.round(npl * 0.85));
         const maxFall = Math.min(1000, Math.round(npl * 0.25));
-        const x265Params = `hdr10=1:hdr10-opt=1:repeat-headers=1:open-gop=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${npl * 10000},1):max-cll=${maxCll},${maxFall}`;
+        const x265Params = 'hdr10=1:hdr10-opt=1:repeat-headers=1:open-gop=0'
+          + ':colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited'
+          + ':master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)'
+          + `L(${npl * 10000},1):max-cll=${maxCll},${maxFall}`;
 
         const res = await HdrNative.convertToHdr10({
           inputPath: selectedPath,
           vf: vf,
           x265Params: x265Params,
-          crf: '22'
+          crf: '22',
+          preset: document.getElementById('preset').value
         });
 
         statusEl.textContent = `Selesai! Video HDR10 (${res.fileName}) sudah tersimpan ke Galeri (Movies/HDR10Converter).`;
